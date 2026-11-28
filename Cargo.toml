@@ -1,0 +1,37 @@
+[package]
+name = "dw-terminal"
+description = "A simple, very fast terminal with a zen design, made for Claude Code"
+license = "MIT"
+repository = "https://github.com/DeepWorldsSA/DW-Terminal"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+alacritty_terminal = "0.26.0"
+arboard = { version = "3.7.0", default-features = false }
+bytemuck = { version = "1.25.2", features = ["derive"] }
+cosmic-text = "0.19"
+pollster = "1.0.3"
+rfd = { version = "0.18.0", default-features = false }
+unicode-width = "0.2"
+uuid = { version = "1.29.3", features = ["v4"] }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
+windows = { version = "0.62", features = ["Win32_Graphics_DirectWrite", "Win32_Foundation"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_Media_Audio"] }
+winit = "0.30.13"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[build-dependencies]
+winresource = "0.1.34"

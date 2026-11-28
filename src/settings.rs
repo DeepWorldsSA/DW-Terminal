@@ -1,0 +1,457 @@
+use crate::font::{GlyphCache, STYLE_BOLD, STYLE_SMALL};
+use crate::renderer::Instance;
+use crate::sidebar::{GAP, INNER, MARGIN, RADIUS, SECTION};
+use crate::theme::{BACKGROUND, FOREGROUND, Theme, to_linear4};
+use crate::ui::{Rect, alpha, inside, rect, rounded, text, text_centered};
+
+const CARD_WIDTH: f32 = 520.0;
+const PAD: f32 = 20.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    Theme(usize),
+    FontMinus,
+    FontPlus,
+    Animate,
+    SmoothScroll,
+    ColorFade,
+    ClearType,
+    Sound,
+    SoundWaitAll,
+    Folder,
+    Close,
+    Card,
+    Outside,
+}
+
+/// Card geometry in physical px, centered in the window.
+pub struct Layout {
+    s: f32,
+    inner: f32,
+    pub card: Rect,
+    title_y: f32,
+    close: Rect,
+    theme_label_y: f32,
+    themes: Vec<Rect>,
+    font_label_y: f32,
+    minus: Rect,
+    value: Rect,
+    plus: Rect,
+    folder_label_y: f32,
+    folder: Rect,
+    bg_label_y: f32,
+    animate: Rect,
+    smooth: Rect,
+    color_fade: Rect,
+    cleartype: Rect,
+    sound: Rect,
+    sound_all: Rect,
+    footer_y: f32,
+}
+
+impl Layout {
+    pub fn new(w: f32, h: f32, s: f32, cell_h: f32, theme_count: usize) -> Self {
+        let margin = (MARGIN * s).round();
+        let pad = (PAD * s).round();
+        let inner = (INNER * s).round();
+        let gap = (GAP * s).round();
+        let section = (SECTION * s).round();
+        let card_w = (CARD_WIDTH * s).min(w - 2.0 * margin).round();
+        let content_w = card_w - 2.0 * pad;
+        let row_h = 2.0 * cell_h + 2.0 * (8.0 * s).round();
+        let control_h = cell_h + 2.0 * (8.0 * s).round();
+
+        // Lay out top-down from y = 0, then shift the whole card to the center.
+        let mut y = pad;
+        let title_y = y;
+        y += cell_h + section;
+        let theme_label_y = y;
+        y += cell_h + gap;
+        let mut themes = Vec::with_capacity(theme_count);
+        for _ in 0..theme_count {
+            themes.push([pad, y, content_w, row_h]);
+            y += row_h + gap;
+        }
+        y += section - gap;
+        let font_label_y = y;
+        y += cell_h + gap;
+        let button_w = (control_h * 1.4).round();
+        let minus = [pad, y, button_w, control_h];
+        let value = [pad + button_w + gap, y, (cell_h * 4.0).round(), control_h];
+        let plus = [value[0] + value[2] + gap, y, button_w, control_h];
+        y += control_h + section;
+        let folder_label_y = y;
+        y += cell_h + gap;
+        let folder = [pad, y, content_w, control_h];
+        y += control_h + section;
+        let bg_label_y = y;
+        y += cell_h + gap;
+        let animate = [pad, y, content_w, control_h];
+        y += control_h + gap;
+        let smooth = [pad, y, content_w, control_h];
+        y += control_h + gap;
+        let color_fade = [pad, y, content_w, control_h];
+        y += control_h + gap;
+        let cleartype = [pad, y, content_w, control_h];
+        y += control_h + gap;
+        let sound = [pad, y, content_w, control_h];
+        y += control_h + gap;
+        let sound_all = [pad, y, content_w, control_h];
+        y += control_h + section;
+        let footer_y = y;
+        y += cell_h + pad;
+
+        let card_h = y;
+        let ox = ((w - card_w) * 0.5).round();
+        let oy = ((h - card_h) * 0.5).round().max(margin);
+        let shift = |r: Rect| [r[0] + ox, r[1] + oy, r[2], r[3]];
+        Self {
+            s,
+            inner,
+            card: [ox, oy, card_w, card_h],
+            title_y: title_y + oy,
+            close: [ox + card_w - pad - cell_h, oy + title_y, cell_h, cell_h],
+            theme_label_y: theme_label_y + oy,
+            themes: themes.into_iter().map(shift).collect(),
+            font_label_y: font_label_y + oy,
+            minus: shift(minus),
+            value: shift(value),
+            plus: shift(plus),
+            folder_label_y: folder_label_y + oy,
+            folder: shift(folder),
+            bg_label_y: bg_label_y + oy,
+            animate: shift(animate),
+            smooth: shift(smooth),
+            color_fade: shift(color_fade),
+            cleartype: shift(cleartype),
+            sound: shift(sound),
+            sound_all: shift(sound_all),
+            footer_y: footer_y + oy,
+        }
+    }
+
+    pub fn hit(&self, x: f32, y: f32) -> Hit {
+        if !inside(self.card, x, y) {
+            return Hit::Outside;
+        }
+        if inside(self.close, x, y) {
+            return Hit::Close;
+        }
+        if let Some(i) = self.themes.iter().position(|r| inside(*r, x, y)) {
+            return Hit::Theme(i);
+        }
+        if inside(self.minus, x, y) {
+            return Hit::FontMinus;
+        }
+        if inside(self.plus, x, y) {
+            return Hit::FontPlus;
+        }
+        if inside(self.animate, x, y) {
+            return Hit::Animate;
+        }
+        if inside(self.color_fade, x, y) {
+            return Hit::ColorFade;
+        }
+        if inside(self.smooth, x, y) {
+            return Hit::SmoothScroll;
+        }
+        if inside(self.sound, x, y) {
+            return Hit::Sound;
+        }
+        if inside(self.sound_all, x, y) {
+            return Hit::SoundWaitAll;
+        }
+        if inside(self.cleartype, x, y) {
+            return Hit::ClearType;
+        }
+        if inside(self.folder, x, y) {
+            return Hit::Folder;
+        }
+        Hit::Card
+    }
+
+    fn pad_x(&self) -> f32 {
+        self.themes.first().map_or(self.card[0], |r| r[0])
+    }
+}
+
+pub struct View {
+    pub theme: usize,
+    pub font_pt: f32,
+    pub animate: bool,
+    pub smooth_scroll: bool,
+    pub color_fade: bool,
+    pub cleartype: bool,
+    pub sound: bool,
+    pub sound_wait_all: bool,
+    pub folder: String,
+    pub hover: Option<Hit>,
+    pub accent: [f32; 4],
+}
+
+pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, themes: &[Theme], l: &Layout, screen: [f32; 2], v: &View) {
+    let s = l.s;
+    let current = &themes[v.theme];
+    let fg = to_linear4(current.colors[FOREGROUND], 1.0);
+    let dim = alpha(fg, 0.45);
+    let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
+    let radius = (RADIUS * s).round();
+    let hot = |h: Hit| v.hover == Some(h);
+    let label_w = l.card[2] - 2.0 * (l.pad_x() - l.card[0]);
+
+    // Dim the whole window, then a card with a thin ring.
+    out.push(rect([0.0, 0.0, screen[0], screen[1]], [0.0, 0.0, 0.0, 0.45]));
+    let c = l.card;
+    let ring = s.max(1.0).round();
+    out.push(rounded(
+        [c[0] - ring, c[1] - ring, c[2] + 2.0 * ring, c[3] + 2.0 * ring],
+        radius * 1.5 + ring,
+        alpha(fg, 0.14),
+    ));
+    out.push(rounded(c, radius * 1.5, to_linear4(current.panel, 0.97)));
+
+    text(out, glyphs, l.pad_x(), l.title_y, "Settings", fg, label_w, STYLE_BOLD);
+    if hot(Hit::Close) {
+        out.push(rounded(l.close, (5.0 * s).round(), alpha(fg, 0.10)));
+    }
+    text_centered(out, glyphs, l.close, l.close[1], "×", if hot(Hit::Close) { fg } else { dim }, 0);
+
+    text(
+        out,
+        glyphs,
+        l.pad_x(),
+        l.theme_label_y,
+        "Theme",
+        alpha(fg, 0.45),
+        label_w,
+        STYLE_SMALL,
+    );
+    for (i, r) in l.themes.iter().enumerate() {
+        let t = &themes[i];
+        let selected = i == v.theme;
+        if selected {
+            out.push(rounded(*r, radius, alpha(v.accent, 0.16)));
+        } else if hot(Hit::Theme(i)) {
+            out.push(rounded(*r, radius, alpha(fg, 0.06)));
+        }
+        // Preview swatch: the theme background, "Aa" in its foreground, four ANSI hues.
+        let sw_h = r[3] - 2.0 * (8.0 * s).round();
+        let dot = (3.5 * s).round();
+        let dots_w = 4.0 * (2.0 * dot) + 3.0 * (4.0 * s).round();
+        let sw = [
+            r[0] + l.inner,
+            r[1] + (8.0 * s).round(),
+            l.inner + 2.0 * cw + l.inner + dots_w + l.inner,
+            sw_h,
+        ];
+        out.push(rounded(
+            [sw[0] - ring, sw[1] - ring, sw[2] + 2.0 * ring, sw[3] + 2.0 * ring],
+            radius * 0.75 + ring,
+            alpha(fg, 0.16),
+        ));
+        out.push(rounded(sw, radius * 0.75, to_linear4(t.colors[BACKGROUND], 1.0)));
+        let sy = sw[1] + ((sw[3] - ch) * 0.5).round();
+        text(
+            out,
+            glyphs,
+            sw[0] + l.inner,
+            sy,
+            "Aa",
+            to_linear4(t.colors[FOREGROUND], 1.0),
+            2.0 * cw,
+            STYLE_BOLD,
+        );
+        let mut dx = sw[0] + l.inner + 2.0 * cw + l.inner;
+        for ansi in [1, 2, 4, 5] {
+            out.push(rounded(
+                [dx, sw[1] + sw[3] * 0.5 - dot, 2.0 * dot, 2.0 * dot],
+                dot,
+                to_linear4(t.colors[ansi], 1.0),
+            ));
+            dx += 2.0 * dot + (4.0 * s).round();
+        }
+
+        let tx = sw[0] + sw[2] + l.inner + (4.0 * s).round();
+        let line1 = r[1] + ((r[3] - 2.0 * ch) * 0.5).round();
+        let check_w = if selected { 2.0 * cw + l.inner } else { 0.0 };
+        let max_w = r[0] + r[2] - l.inner - check_w - tx;
+        text(out, glyphs, tx, line1, t.name, fg, max_w, STYLE_BOLD);
+        text(out, glyphs, tx, line1 + ch, t.description, dim, max_w, 0);
+        if selected {
+            text(
+                out,
+                glyphs,
+                r[0] + r[2] - l.inner - cw,
+                r[1] + ((r[3] - ch) * 0.5).round(),
+                "✓",
+                v.accent,
+                cw,
+                STYLE_BOLD,
+            );
+        }
+    }
+
+    text(
+        out,
+        glyphs,
+        l.pad_x(),
+        l.font_label_y,
+        "Font size",
+        alpha(fg, 0.45),
+        label_w,
+        STYLE_SMALL,
+    );
+    for (r, label, h) in [(l.minus, "−", Hit::FontMinus), (l.plus, "+", Hit::FontPlus)] {
+        out.push(rounded(r, radius, alpha(fg, if hot(h) { 0.16 } else { 0.08 })));
+        text_centered(out, glyphs, r, r[1] + ((r[3] - ch) * 0.5).round(), label, fg, STYLE_BOLD);
+    }
+    let value = format!("{} pt", v.font_pt.round());
+    text_centered(out, glyphs, l.value, l.value[1] + ((l.value[3] - ch) * 0.5).round(), &value, fg, 0);
+
+    text(
+        out,
+        glyphs,
+        l.pad_x(),
+        l.bg_label_y,
+        "Options",
+        alpha(fg, 0.45),
+        label_w,
+        STYLE_SMALL,
+    );
+    text(
+        out,
+        glyphs,
+        l.pad_x(),
+        l.folder_label_y,
+        "Claude folder",
+        alpha(fg, 0.45),
+        label_w,
+        STYLE_SMALL,
+    );
+    let f = l.folder;
+    out.push(rounded(f, radius, alpha(fg, if hot(Hit::Folder) { 0.12 } else { 0.06 })));
+    let fy = f[1] + ((f[3] - ch) * 0.5).round();
+    let action = "Change…";
+    let action_w = crate::ui::text_width(glyphs, action);
+    let path_room = f[2] - 3.0 * l.inner - action_w;
+    // Long paths keep their end visible: the folder name matters more than the drive.
+    let shown = crate::ui::tail_fit(glyphs, &v.folder, path_room);
+    text(out, glyphs, f[0] + l.inner, fy, &shown, fg, path_room, 0);
+    text(
+        out,
+        glyphs,
+        f[0] + f[2] - l.inner - action_w,
+        fy,
+        action,
+        v.accent,
+        action_w,
+        STYLE_BOLD,
+    );
+
+    toggle_row(
+        out,
+        glyphs,
+        l,
+        l.animate,
+        "Animated backdrop",
+        v.animate,
+        hot(Hit::Animate),
+        v.accent,
+        fg,
+    );
+    toggle_row(
+        out,
+        glyphs,
+        l,
+        l.smooth,
+        "Smooth scroll",
+        v.smooth_scroll,
+        hot(Hit::SmoothScroll),
+        v.accent,
+        fg,
+    );
+    toggle_row(
+        out,
+        glyphs,
+        l,
+        l.color_fade,
+        "Color transition between sessions",
+        v.color_fade,
+        hot(Hit::ColorFade),
+        v.accent,
+        fg,
+    );
+    toggle_row(
+        out,
+        glyphs,
+        l,
+        l.cleartype,
+        "ClearType text (LCD screens only)",
+        v.cleartype,
+        hot(Hit::ClearType),
+        v.accent,
+        fg,
+    );
+
+    toggle_row(
+        out,
+        glyphs,
+        l,
+        l.sound,
+        "Sound when a task finishes",
+        v.sound,
+        hot(Hit::Sound),
+        v.accent,
+        fg,
+    );
+    toggle_row(
+        out,
+        glyphs,
+        l,
+        l.sound_all,
+        "Sound only when all tasks are done",
+        v.sound_wait_all,
+        hot(Hit::SoundWaitAll),
+        v.accent,
+        fg,
+    );
+
+    text(out, glyphs, l.pad_x(), l.footer_y, "Esc to close", alpha(fg, 0.30), label_w, 0);
+}
+
+/// Label on the left, on/off switch on the right.
+#[allow(clippy::too_many_arguments)]
+fn toggle_row(
+    out: &mut Vec<Instance>,
+    glyphs: &mut GlyphCache,
+    l: &Layout,
+    a: Rect,
+    label: &str,
+    on: bool,
+    hot: bool,
+    accent: [f32; 4],
+    fg: [f32; 4],
+) {
+    let s = l.s;
+    let ch = glyphs.cell_h;
+    if hot {
+        out.push(rounded(a, (RADIUS * s).round(), alpha(fg, 0.06)));
+    }
+    let ty = a[1] + ((a[3] - ch) * 0.5).round();
+    let knob = (ch * 0.42).round();
+    let track = [
+        a[0] + a[2] - l.inner - 4.0 * knob,
+        a[1] + (a[3] - 2.0 * knob) * 0.5,
+        4.0 * knob,
+        2.0 * knob,
+    ];
+    text(out, glyphs, a[0] + l.inner, ty, label, fg, track[0] - a[0] - 2.0 * l.inner, 0);
+    out.push(rounded(track, knob, if on { accent } else { alpha(fg, 0.22) }));
+    let kx = if on { track[0] + track[2] - 2.0 * knob } else { track[0] };
+    let inset = (2.0 * s).round();
+    out.push(rounded(
+        [kx + inset, track[1] + inset, 2.0 * knob - 2.0 * inset, 2.0 * knob - 2.0 * inset],
+        knob - inset,
+        [1.0, 1.0, 1.0, 0.95],
+    ));
+}

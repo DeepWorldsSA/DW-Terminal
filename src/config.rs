@@ -1,0 +1,145 @@
+use std::path::PathBuf;
+
+pub struct Config {
+    pub font: Option<String>,
+    pub font_size: f32,
+    pub sidebar_width: f32,
+    pub theme: String,
+    pub animate: bool,
+    pub smooth_scroll: bool,
+    pub color_fade: bool,
+    pub sound: bool,
+    pub sound_wait_all: bool,
+    /// ClearType text (subpixel, RGB-stripe LCD only). Off by default: it fringes on OLED panels.
+    pub cleartype: bool,
+    /// Working folder of new sessions. None = the folder DW Terminal started in.
+    pub base_dir: Option<PathBuf>,
+    pub favorites: Vec<String>,
+    pub recents: Vec<String>,
+}
+
+const DEFAULT: &str = "\
+# DW Terminal configuration. One `key = value` per line.
+# font: family name of an installed font. Empty = Cascadia Mono.
+# Suggested: JetBrains Mono, Iosevka Term, Commit Mono, Maple Mono, Berkeley Mono
+font =
+font_size = 11
+sidebar_width = 236
+# theme: Ember, Abyss, Grove, Graphite or Paper
+theme = Ember
+animate = true
+smooth_scroll = true
+color_fade = true
+sound = true
+sound_wait_all = false
+# Folders: favorites and recents are separated by |
+base_dir =
+favorites =
+recents =
+";
+
+fn path() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("config.txt"))
+}
+
+pub fn load() -> Config {
+    let mut cfg = Config {
+        font: None,
+        font_size: 11.0,
+        sidebar_width: 236.0,
+        theme: "Ember".into(),
+        animate: true,
+        smooth_scroll: true,
+        color_fade: true,
+        sound: true,
+        sound_wait_all: false,
+        cleartype: false,
+        base_dir: None,
+        favorites: Vec::new(),
+        recents: Vec::new(),
+    };
+    let Some(path) = path() else { return cfg };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(_) => {
+            // First run: write a documented default file.
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&path, DEFAULT);
+            return cfg;
+        }
+    };
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let value = value.trim();
+        match key.trim() {
+            "font" if !value.is_empty() => cfg.font = Some(value.to_string()),
+            "font_size" => cfg.font_size = value.parse().unwrap_or(cfg.font_size).clamp(6.0, 40.0),
+            "sidebar_width" => cfg.sidebar_width = value.parse().unwrap_or(cfg.sidebar_width),
+            "theme" if !value.is_empty() => cfg.theme = value.to_string(),
+            "animate" => cfg.animate = value != "false",
+            "smooth_scroll" => cfg.smooth_scroll = value != "false",
+            "color_fade" => cfg.color_fade = value != "false",
+            "sound" => cfg.sound = value != "false",
+            "sound_wait_all" => cfg.sound_wait_all = value == "true",
+            "cleartype" => cfg.cleartype = value != "false",
+            "base_dir" if !value.is_empty() => cfg.base_dir = Some(PathBuf::from(value)),
+            "favorites" => cfg.favorites = split_list(value),
+            "recents" => cfg.recents = split_list(value),
+            _ => {}
+        }
+    }
+    cfg
+}
+
+fn split_list(value: &str) -> Vec<String> {
+    value
+        .split('|')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+pub fn save_list(key: &str, items: &[String]) {
+    save(key, &items.join(" | "));
+}
+
+/// Rewrites one `key = value` line, or appends it. Keeps comments and other keys.
+pub fn save(key: &str, value: &str) {
+    let Some(path) = path() else { return };
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut found = false;
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(|line| match line.split_once('=') {
+            Some((k, _)) if k.trim() == key => {
+                found = true;
+                format!("{key} = {value}")
+            }
+            _ => line.to_string(),
+        })
+        .collect();
+    if !found {
+        lines.push(format!("{key} = {value}"));
+    }
+    let _ = std::fs::write(&path, lines.join("\n") + "\n");
+}
+
+/// %APPDATA%\DWTerminal: settings and saved sessions.
+pub fn data_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("DWTerminal"))
+}
+
+/// Moves the data of the former name (ClaudeTerm) to the current folder, once.
+pub fn migrate() {
+    let Some(new) = data_dir() else {
+        return;
+    };
+    if let Some(old) = new.parent().map(|p| p.join("ClaudeTerm")) {
+        if old.is_dir() && !new.exists() {
+            let _ = std::fs::rename(&old, &new);
+        }
+    }
+}
