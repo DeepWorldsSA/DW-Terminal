@@ -22,6 +22,7 @@ pub enum Hit {
     Usage,
     TypeGlow,
     EraseFade,
+    TypeWhite,
     TypeColor,
     SoundFile,
     SoundReset,
@@ -58,6 +59,7 @@ pub struct Layout {
     usage: Rect,
     type_glow: Rect,
     erase_fade: Rect,
+    type_white: Rect,
     type_color: Rect,
     auto_update: Rect,
     footer_y: f32,
@@ -124,6 +126,8 @@ impl Layout {
         y += control_h + gap;
         let erase_fade = [pad, y, content_w, control_h];
         y += control_h + gap;
+        let type_white = [pad, y, content_w, control_h];
+        y += control_h + gap;
         let type_color = [pad, y, content_w, control_h];
         y += control_h + gap;
         let auto_update = [pad, y, content_w, control_h];
@@ -166,6 +170,7 @@ impl Layout {
             usage: shift(usage),
             type_glow: shift(type_glow),
             erase_fade: shift(erase_fade),
+            type_white: shift(type_white),
             type_color: shift(type_color),
             auto_update: shift(auto_update),
             footer_y: footer_y + oy,
@@ -223,6 +228,9 @@ impl Layout {
         if inside(self.erase_fade, x, y) {
             return Hit::EraseFade;
         }
+        if inside(self.type_white, x, y) {
+            return Hit::TypeWhite;
+        }
         if inside(self.type_color, x, y) {
             return Hit::TypeColor;
         }
@@ -269,7 +277,8 @@ pub struct View {
     pub usage: bool,
     pub type_glow: bool,
     pub erase_fade: bool,
-    /// Strength of the typed letter color, 0 to 1.
+    pub type_white: bool,
+    /// Strength of the typing effects, 0 to 1.
     pub type_color: f32,
     /// Chosen completion sound; None = the default chime.
     pub sound_file: Option<String>,
@@ -564,6 +573,17 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, themes: &[Theme], 
         v.accent,
         fg,
     );
+    toggle_row(
+        out,
+        glyphs,
+        l,
+        l.type_white,
+        "White glow instead of the session color",
+        v.type_white,
+        hot(Hit::TypeWhite),
+        v.accent,
+        fg,
+    );
     // Slider: label and percent on the left, track on the right, a filled part and a knob.
     let a = l.type_color;
     if hot(Hit::TypeColor) {
@@ -571,7 +591,7 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, themes: &[Theme], 
     }
     let t = l.color_track();
     let ty = a[1] + ((a[3] - ch) * 0.5).round();
-    let label = format!("Typed letter color  {}%", (v.type_color * 100.0).round());
+    let label = format!("Typing effect intensity  {}%", (v.type_color * 100.0).round());
     text(out, glyphs, a[0] + l.inner, ty, &label, fg, t[0] - a[0] - 2.0 * l.inner, 0);
     out.push(rounded(t, t[3] * 0.5, alpha(fg, 0.18)));
     let fill = (t[2] * v.type_color).round();

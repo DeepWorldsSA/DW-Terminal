@@ -148,6 +148,11 @@ fn in_region(i: &Instance, top: f32, bottom: f32) -> bool {
     i.size[1] > 0.0 && cy >= top && cy < bottom
 }
 
+/// Relative luminance, 0 (black) to 1 (white).
+fn luminance(c: Rgb) -> f32 {
+    (0.2126 * c.r as f32 + 0.7152 * c.g as f32 + 0.0722 * c.b as f32) / 255.0
+}
+
 /// Blend of a toward b: t = 0 gives a, t = 1 gives b.
 fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
     let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
@@ -492,6 +497,8 @@ struct State {
     /// Strength of the typed letter color, 0 to 1; the settings slider is being dragged.
     type_color: f32,
     slider_drag: bool,
+    /// Typing effects in white (a glow) instead of the session color.
+    type_white: bool,
     /// Grid cell of the caret, the real cursor or the one Claude paints.
     caret_cell: Option<Point>,
     /// Last printable key and last erase key: the next caret moves come from them.
@@ -1477,6 +1484,13 @@ impl State {
         };
         let bullets = annotate::bullets(&grid, &in_code);
         let link_fg = mix(accent, theme.colors[theme::FOREGROUND], LINK_LIGHTEN);
+        // Typing effects: the session color, or a white glow (the full text color on a light theme).
+        let light_theme = luminance(theme.colors[BACKGROUND]) > 0.5;
+        let glow_fg = match (self.type_white, light_theme) {
+            (false, _) => accent,
+            (true, false) => Rgb { r: 255, g: 255, b: 255 },
+            (true, true) => theme.colors[theme::FOREGROUND],
+        };
         let in_link = |row: usize, col: usize| links.iter().position(|l| l.row == row && col >= l.start && col < l.end);
         // Claude hides the terminal cursor and paints its own: one lone inverse cell in the lower part.
         // That cell is drawn plain, and the breathing caret goes there.
@@ -1645,7 +1659,7 @@ impl State {
             let fade = self.glow_at(v.point);
             if fade > 0.0 {
                 // Full accent for the first third of the fade, then an ease back to the text color.
-                fg = mix(fg, accent, (fade / 0.65).min(1.0).powf(1.5) * self.type_color);
+                fg = mix(fg, glow_fg, (fade / 0.65).min(1.0).powf(1.5) * self.type_color);
                 bold |= fade > 0.65 && self.type_color > 0.0;
             }
             let width = if flags.contains(Flags::WIDE_CHAR) { 2.0 * cw } else { cw };
@@ -1757,7 +1771,7 @@ impl State {
             let col = p.column.0;
             let x = ox + col as f32 * cw + if col >= shift[g].1 { shift[g].0 } else { 0.0 };
             let y = oy + g as f32 * ch + prompt_dy(g) + row_dy[g];
-            let color = mix(theme.colors[theme::FOREGROUND], accent, self.type_color);
+            let color = mix(theme.colors[theme::FOREGROUND], glow_fg, self.type_color);
             ui::text(&mut overlay, &mut self.glyphs, x, y, &c.to_string(), to_linear4(color, k * k), 2.0 * cw, STYLE_BOLD);
         }
         let thin = (ch / 9.0).max(2.0).round();
@@ -2193,6 +2207,7 @@ impl App {
                 usage: self.config.usage,
                 type_glow: self.config.type_glow,
                 erase_fade: self.config.erase_fade,
+                type_white: self.config.type_white,
                 type_color: st.type_color,
                 sound_file: self.config.done_sound.as_ref().map(|p| p.to_string_lossy().to_string()),
                 folder: self
@@ -2411,6 +2426,7 @@ impl ApplicationHandler<UserEvent> for App {
             erase_fade: self.config.erase_fade,
             type_color: self.config.type_color,
             slider_drag: false,
+            type_white: self.config.type_white,
             caret_cell: None,
             typed_at: None,
             erased_at: None,
@@ -3119,6 +3135,12 @@ impl ApplicationHandler<UserEvent> for App {
                         settings::Hit::TypeColor => {
                             st.slider_drag = true;
                             st.type_color = st.settings_layout(self.themes.len()).type_color_at(st.mouse_px.x as f32);
+                            st.window.request_redraw();
+                        }
+                        settings::Hit::TypeWhite => {
+                            self.config.type_white = !self.config.type_white;
+                            config::save("type_white", if self.config.type_white { "true" } else { "false" });
+                            st.type_white = self.config.type_white;
                             st.window.request_redraw();
                         }
                         settings::Hit::EraseFade => {
