@@ -64,3 +64,33 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, theme: &Theme, r: 
     let lx = icon_rect[0] + icon + (6.0 * s).round();
     text(out, glyphs, lx, ty, label, alpha(c, strength), r[0] + r[2] - lx, STYLE_SMALL);
 }
+
+/// Update chip on the title strip, left of the quick action.
+pub fn update_label(found: &crate::update::Found) -> String {
+    if found.installed {
+        format!("Restart to update to {}", found.version)
+    } else {
+        format!("{} available", found.version)
+    }
+}
+
+pub fn update_rect(right: f32, strip_h: f32, s: f32, glyphs: &GlyphCache, label: &str) -> Rect {
+    let pad = (9.0 * s).round();
+    let icon = (glyphs.cell_h * 0.8).round();
+    let w = (pad + icon + (6.0 * s).round() + styled_width(glyphs, label, LABEL) + pad * 1.3).round();
+    let h = glyphs.cell_h + (6.0 * s).round();
+    [right - w, ((strip_h - h) * 0.5).round(), w, h]
+}
+
+/// A soft chip in the accent color: visible, but quiet.
+pub fn draw_update(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, r: Rect, label: &str, accent: [f32; 4], hovered: bool, s: f32) {
+    out.push(rounded(r, (r[3] * 0.5).round(), alpha(accent, if hovered { 0.26 } else { 0.14 })));
+    let ch = glyphs.cell_h;
+    let pad = (9.0 * s).round();
+    let icon = (ch * 0.8).round();
+    let icon_rect = [r[0] + pad, r[1] + (r[3] - icon) * 0.5, icon, icon];
+    glyph_centered(out, glyphs, icon_rect, '↑', alpha(accent, 1.0), 0);
+    let lx = icon_rect[0] + icon + (6.0 * s).round();
+    let ty = r[1] + ((r[3] - ch) * 0.5).round();
+    text(out, glyphs, lx, ty, label, alpha(accent, if hovered { 1.0 } else { 0.85 }), r[0] + r[2] - lx, STYLE_SMALL);
+}

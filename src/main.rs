@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod annotate;
+mod choices;
 mod chrome;
 mod config;
 mod dwrite;
@@ -10,6 +11,7 @@ mod launcher;
 mod menu;
 mod persist;
 mod process;
+mod queued;
 mod quick;
 mod renderer;
 mod session;
@@ -18,12 +20,13 @@ mod sound;
 mod sidebar;
 mod theme;
 mod ui;
+mod update;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::Event as TermEvent;
-use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::TermMode;
@@ -58,6 +61,13 @@ const BOTTOM_PAD: f32 = 6.0;
 const FRAME_ANIM: Duration = Duration::from_millis(33);
 // UI effects (spinner, breath, caret) run at 60 fps for smooth motion.
 const FRAME_UI: Duration = Duration::from_millis(16);
+/// Smooth scroll speed: 1/s. Low enough that wheel notches chain into one motion.
+const SCROLL_EASE: f32 = 10.0;
+/// Cursor glide speed, 1/s: long moves, and one-cell moves while typing.
+const CURSOR_EASE: f32 = 28.0;
+const CURSOR_EASE_TYPING: f32 = 55.0;
+/// Space between the top edge of the prompt card and the prompt text, in rows.
+const PROMPT_MARGIN: f32 = 0.8;
 // Output must last this long to count as work: short refresh pings do not flicker the row.
 const BURST_MIN: Duration = Duration::from_millis(700);
 // Window accent crossfade when the active session changes color.
@@ -112,6 +122,22 @@ fn clean_title(title: &str) -> String {
         }
     }
     t.to_string()
+}
+
+/// "Claude Code" with or without its status glyph (spinner or ✳): the title before a topic exists.
+fn is_generic_claude_title(title: &str) -> bool {
+    let t = title.trim_start();
+    let rest = match t.chars().next() {
+        Some(c) if c == '✳' || ('\u{2800}'..='\u{28FF}').contains(&c) => &t[c.len_utf8()..],
+        _ => t,
+    };
+    rest.trim() == "Claude Code"
+}
+
+/// An instance belongs to the scrolling region when its center is in it.
+fn in_region(i: &Instance, top: f32, bottom: f32) -> bool {
+    let cy = i.pos[1] + i.size[1] * 0.5;
+    i.size[1] > 0.0 && cy >= top && cy < bottom
 }
 
 fn font_px(pt: f32, scale: f32) -> f32 {
@@ -170,6 +196,8 @@ struct Tab {
     last_output: Instant,
     /// Start of the current output burst.
     burst_start: Instant,
+    /// Claude's state from its title: Some(true) busy (spinner), Some(false) idle (✳), None for other programs.
+    title_busy: Option<bool>,
     was_working: bool,
     done: bool,
     bell: bool,
@@ -198,6 +226,7 @@ impl Tab {
             color,
             last_output: Instant::now(),
             burst_start: Instant::now(),
+            title_busy: None,
             was_working: false,
             done: false,
             bell: false,
@@ -240,6 +269,10 @@ impl Tab {
     }
 
     fn working(&self) -> bool {
+        // Output bursts are a guess: Claude redraws its screen while idle. Its title is exact.
+        if let Some(busy) = self.title_busy {
+            return busy;
+        }
         self.last_output.elapsed() < ACTIVITY_WINDOW && self.last_output.duration_since(self.burst_start) >= BURST_MIN
     }
 
@@ -369,6 +402,8 @@ struct App {
     themes: Vec<Theme>,
     theme: usize,
     state: Option<State>,
+    /// The update thread runs once per process.
+    update_started: bool,
 }
 
 struct State {
@@ -387,6 +422,11 @@ struct State {
     settings_open: bool,
     settings_hover: Option<settings::Hit>,
     quick_hover: bool,
+    /// Scroll offset of the settings card, in px.
+    settings_scroll: f32,
+    /// New version found by the update thread: a chip on the title strip.
+    update: Option<update::Found>,
+    update_hover: bool,
     chrome_hover: Option<chrome::Hit>,
     last_strip_click: Instant,
     /// Session list scroll, eased toward the target for smooth wheel steps.
@@ -398,6 +438,22 @@ struct State {
     color_fade: bool,
     /// Vertical offset of the terminal content in px, eased back to 0 after a scroll.
     scroll_frac: f32,
+    /// Rows built above and below the viewport while a scroll eases in.
+    scroll_pad: usize,
+    /// Wheel motion below one line, kept for the next event.
+    wheel_acc: f32,
+    /// Smooth scroll for apps that scroll themselves (Claude in full screen): the wheel goes to the app,
+    /// the next screens are compared to find how far the content moved, then the move is eased.
+    app_wheel_at: Option<Instant>,
+    app_frac: f32,
+    /// Shift in rows of the last move, and the region instances before it: they fill the band the move reveals.
+    app_shift: i32,
+    app_old: Vec<Instance>,
+    /// Last screen of the scrolling region (rows above the prompt): row texts and instances.
+    prev_rows: Vec<String>,
+    prev_instances: Vec<Instance>,
+    /// Scrolling region in px: (top, bottom).
+    region_px: (f32, f32),
     cursor_icon: CursorIcon,
     accent_from: [f32; 4],
     accent_to: [f32; 4],
@@ -474,6 +530,16 @@ impl State {
 
     fn on_quick(&self, x: f32, y: f32) -> bool {
         ui::inside(self.quick_rect(), x, y)
+    }
+
+    fn update_rect(&self) -> Option<ui::Rect> {
+        let found = self.update.as_ref()?;
+        let right = self.quick_rect()[0] - (8.0 * self.scale()).round();
+        Some(quick::update_rect(right, self.chrome().height(), self.scale(), &self.glyphs, &quick::update_label(found)))
+    }
+
+    fn on_update(&self, x: f32, y: f32) -> bool {
+        self.update_rect().is_some_and(|r| ui::inside(r, x, y))
     }
 
     fn menu_layout(&self, m: &menu::Menu) -> menu::Layout {
@@ -568,11 +634,12 @@ impl State {
 
     fn settings_layout(&self, themes: usize) -> settings::Layout {
         let (w, h) = self.renderer.size();
-        settings::Layout::new(w, h, self.scale(), self.glyphs.cell_h, themes)
+        settings::Layout::new(w, h, self.scale(), self.glyphs.cell_h, themes, self.settings_scroll)
     }
 
     fn toggle_settings(&mut self) {
         self.settings_open = !self.settings_open;
+        self.settings_scroll = 0.0;
         self.settings_hover = None;
         self.hover = None;
         self.window.request_redraw();
@@ -752,6 +819,9 @@ impl State {
             return;
         }
         self.scroll_frac = 0.0;
+        self.app_frac = 0.0;
+        self.app_old.clear();
+        self.prev_rows.clear();
         if self.tabs[index].session.is_none() {
             let (cols, rows, cw, ch) = (self.cols, self.rows, self.glyphs.cell_w, self.glyphs.cell_h);
             start_session(&self.proxy, &mut self.tabs[index], cols, rows, cw, ch);
@@ -899,6 +969,9 @@ impl State {
             return;
         }
         let mode = self.mode();
+        if mode.intersects(TermMode::MOUSE_MODE) || mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+            self.app_wheel_at = Some(Instant::now());
+        }
         if mode.intersects(TermMode::MOUSE_MODE) {
             let (col, row) = self.cell_at(self.mouse_px);
             let button = if lines > 0 { 64 } else { 65 };
@@ -928,8 +1001,14 @@ impl State {
 
     fn rebuild(&mut self, theme: &Theme) {
         self.term_instances.clear();
-        let (ox, oy) = self.origin();
         let (cw, ch) = (self.glyphs.cell_w, self.glyphs.cell_h);
+        // While a scroll eases in, rows outside the viewport slide into view: build them too.
+        // Rows below use grid indices: grid row = screen row + pad.
+        let pad = if self.scroll_frac == 0.0 { 0 } else { ((self.scroll_frac.abs() / ch).ceil() as usize + 1).min(self.rows) };
+        self.scroll_pad = pad;
+        let n = self.rows + 2 * pad;
+        let (ox, oy) = self.origin();
+        let oy = oy - pad as f32 * ch;
         let term = self.session().term.clone();
         let term = term.lock();
         let content = term.renderable_content();
@@ -940,6 +1019,7 @@ impl State {
         let mut overlay: Vec<Instance> = Vec::with_capacity(4096);
         let cursor = content.cursor;
         let cursor_row = cursor.point.line.0 + offset;
+        let crow = cursor_row + pad as i32;
         let cursor_col = cursor.point.column.0;
         let block_cursor = self.focused && cursor.shape == CursorShape::Block;
         let selection = content.selection;
@@ -956,34 +1036,48 @@ impl State {
             bg: Color,
             flags: Flags,
         }
-        let mut visible: Vec<Visible> = Vec::with_capacity(self.rows * self.cols);
-        let mut grid: Vec<Vec<annotate::Cell>> = vec![Vec::with_capacity(self.cols); self.rows];
-        for indexed in content.display_iter {
-            let row = indexed.point.line.0 + offset;
-            if row < 0 || row as usize >= self.rows {
-                continue;
-            }
-            let cell = indexed.cell;
-            grid[row as usize].push(annotate::Cell {
-                c: cell.c,
-                fg: cell.fg,
-                bg: cell.bg,
-            });
+        let mut visible: Vec<Visible> = Vec::with_capacity(n * self.cols);
+        let mut grid: Vec<Vec<annotate::Cell>> = vec![Vec::with_capacity(self.cols); n];
+        let mut push = |row: i32, point: Point, cell: &alacritty_terminal::term::cell::Cell| {
+            let g = (row + pad as i32) as usize;
+            grid[g].push(annotate::Cell { c: cell.c, fg: cell.fg, bg: cell.bg });
             visible.push(Visible {
-                row: row as usize,
-                col: indexed.point.column.0,
-                point: indexed.point,
+                row: g,
+                col: point.column.0,
+                point,
                 c: cell.c,
                 fg: cell.fg,
                 bg: cell.bg,
                 flags: cell.flags,
             });
+        };
+        for indexed in content.display_iter {
+            let row = indexed.point.line.0 + offset;
+            if row < 0 || row as usize >= self.rows {
+                continue;
+            }
+            push(row, indexed.point, indexed.cell);
+        }
+        if pad > 0 {
+            let g = term.grid();
+            let (first, last) = (-(g.history_size() as i32), g.screen_lines() as i32 - 1);
+            let (rows, pad) = (self.rows as i32, pad as i32);
+            for row in (-pad..0).chain(rows..rows + pad) {
+                let line = row - offset;
+                if line < first || line > last {
+                    continue;
+                }
+                for col in 0..g.columns() {
+                    let point = Point::new(Line(line), Column(col));
+                    push(row, point, &g[point]);
+                }
+            }
         }
 
         // Pass 2: code blocks get a frame and the theme syntax palette; links get a color or a chip.
         // Diffs get the code frame too; code detection does not apply inside them.
         let diffs = annotate::diff_blocks(&grid);
-        let mut in_diff = vec![false; self.rows];
+        let mut in_diff = vec![false; n];
         for d in &diffs {
             in_diff[d.first..=d.last].fill(true);
         }
@@ -992,7 +1086,11 @@ impl State {
         blocks.extend(diffs);
         let frame_right = ox + (self.cols as f32 - 1.5) * cw;
         let mut links = annotate::links(&grid);
-        let input_top = annotate::input_box(&grid).map_or(grid.len(), |(t, _)| t);
+        let input = annotate::input_box(&grid);
+        // Popups of the prompt: command suggestions above it, the agent list under it.
+        let suggest = input.and_then(|(top, _)| annotate::suggestions(&grid, top));
+        let agents = input.map_or(Vec::new(), |(_, bottom)| annotate::agent_rows(&grid, bottom + 1));
+        let input_top = suggest.as_ref().map(|sg| sg.first).or(input.map(|(t, _)| t)).unwrap_or(grid.len());
         let spans = annotate::code_spans(&grid, input_top, &links);
         links.extend(spans);
         let hover_url = self.link_hover.and_then(|h| self.links.get(h)).map(|l| l.url.clone());
@@ -1003,11 +1101,11 @@ impl State {
             hidden.push((l.row, l.start, l.end));
             l.end = (l.start + label_cells).min(l.end);
         }
-        let mut in_code = vec![false; self.rows];
+        let mut in_code = vec![false; n];
         let fg_default = to_linear4(theme.colors[theme::FOREGROUND], 1.0);
         // Rows drawn shifted right: code gets a tab of inner padding, user messages one cell.
         // (offset, first shifted column) per row: the response bullet left of the code stays in place.
-        let mut shift = vec![(0.0f32, 0usize); self.rows];
+        let mut shift = vec![(0.0f32, 0usize); n];
         // Wide padding next to blank rows, thin when text touches a block.
         let blank = |r: Option<usize>| {
             r.and_then(|r| grid.get(r))
@@ -1037,7 +1135,7 @@ impl State {
         }
         // User messages: a soft card in the session color replaces Claude's flat gray bar.
         let users = annotate::user_blocks(&grid);
-        let mut user_bg: Vec<Option<Color>> = vec![None; self.rows];
+        let mut user_bg: Vec<Option<Color>> = vec![None; n];
         for u in &users {
             user_bg[u.first..=u.last].fill(Some(u.bg));
             shift[u.first..=u.last].fill(((MESSAGE_INDENT * cw).round(), 0));
@@ -1065,45 +1163,224 @@ impl State {
                 to_linear4(accent, 0.85),
             ));
         }
-        // Claude's prompt: a dark card with a ring in the session color replaces the two rules,
-        // and the mode line under it sits on a pill tinted by the mode.
-        let input = annotate::input_box(&grid);
-        // The mode line under the prompt is drawn in the card header instead (row, target row, x offset).
-        // Skipped when more text follows it, such as the slash command list.
-        let mut moved: Option<(usize, usize, f32)> = None;
+        // Claude's prompt: a soft card in the session color replaces the two rules.
+        // The mode line under it becomes compact chips on the row above the prompt.
+        // Skipped when other text follows the mode line, except the agent list.
+        // Per-row vertical offset and visibility: popups pack and move rows.
+        let mut row_dy = vec![0.0f32; n];
+        let mut row_hidden = vec![false; n];
+        let mut moved: Option<usize> = None;
+        let notice = input.and_then(|(top, _)| annotate::notice(&grid, top));
         if let Some((top, bottom)) = input {
-            // The mode goes on the prompt line, right-aligned, when the typed text leaves room;
-            // otherwise on the free line above it (the hidden top rule).
             let mode = bottom + 1;
-            let alone = grid.iter().skip(mode + 1).all(|r| annotate::text_span(r).is_none());
-            let mut header = false;
-            if let Some((a, b)) = grid.get(mode).and_then(|r| annotate::text_span(r)).filter(|_| alone) {
-                let start = self.cols.saturating_sub(b - a + 1 + 2);
-                let typed_end = grid.get(top + 1).and_then(|r| annotate::text_span(r)).map_or(0, |(_, e)| e);
-                let target = if typed_end + 3 < start {
-                    top + 1
-                } else {
-                    header = true;
-                    top
-                };
-                moved = Some((mode, target, (start as f32 - a as f32) * cw));
+            let alone = grid
+                .iter()
+                .enumerate()
+                .skip(mode + 1)
+                .all(|(r, row)| annotate::text_span(row).is_none() || agents.iter().any(|a| a.row == r));
+            let bar = match grid.get(mode) {
+                Some(row) if alone && annotate::text_span(row).is_some() => annotate::mode_parts(row),
+                _ => Vec::new(),
+            };
+            if !bar.is_empty() {
+                moved = Some(mode);
             }
-            // A soft panel from the prompt down to the bottom edge of the window.
-                        let y0 = oy + top as f32 * ch + if header { 0.0 } else { (ch * 0.5).round() } + (ch * 0.5).round();
+            let y0 = oy + (top + 1) as f32 * ch;
             let (_, win_h) = self.renderer.size();
-            // The soft rounded panel from the prompt to the bottom edge of the window.
             let radius = (10.0 * s).round();
             let card = [ox - (10.0 * s).round(), y0, (self.cols as f32 + RESERVE_COLS) * cw + (20.0 * s).round(), win_h - y0 + radius];
             let tint = if self.focused { to_linear4(accent, 0.07) } else { ui::alpha(fg_default, 0.04) };
-            self.term_instances.push(ui::rounded(card, radius, tint));
+            if y0 < win_h {
+                self.term_instances.push(ui::rounded(card, radius, tint));
+            }
+            // Claude's notice above the prompt ("● high · /effort"): the "/effort" hint goes,
+            // the rest stays right-aligned.
+            if let Some(n) = &notice {
+                if let Some((a, b)) = n.hide {
+                    shift[n.row] = ((b - a + 1) as f32 * cw, n.start);
+                }
+            }
+            if !bar.is_empty() {
+                // The bar sits right above the card, level with the notice.
+                let y = oy + top as f32 * ch - (0.1 * ch).round();
+                if let Some(n) = &notice {
+                    row_dy[n.row] = y - (oy + n.row as f32 * ch);
+                }
+                let chip_h = (ch + 2.0 * s).round();
+                let chip_y = y + ((ch - chip_h) * 0.5).round();
+                let pad = (7.0 * s).round();
+                // Mode and agents: chips right-aligned, left of the notice; the mode in its own color.
+                let mut right = match &notice {
+                    Some(n) => ox + n.start as f32 * cw + shift[n.row].0 - (6.0 * s).round(),
+                    None => ox + self.cols as f32 * cw,
+                };
+                for p in bar.iter().rev().filter(|p| p.kind != annotate::PartKind::Hint) {
+                    let is_mode = p.kind == annotate::PartKind::Mode;
+                    let style = if is_mode { STYLE_BOLD } else { 0 };
+                    let w = ui::styled_width(&self.glyphs, &p.text, style);
+                    let color = if is_mode { resolve(theme, colors, p.fg, Flags::empty()) } else { theme.colors[theme::FOREGROUND] };
+                    let chip = [right - w - 2.0 * pad, chip_y, w + 2.0 * pad, chip_h];
+                    self.term_instances.push(ui::rounded(chip, (chip_h * 0.5).round(), to_linear4(color, if is_mode { 0.18 } else { 0.08 })));
+                    ui::text(&mut overlay, &mut self.glyphs, chip[0] + pad, y, &p.text, to_linear4(color, if is_mode { 1.0 } else { 0.85 }), w + cw, style);
+                    right = chip[0] - (4.0 * s).round();
+                }
+                // Key hints: quiet text from the left.
+                let mut x = ox + (MESSAGE_INDENT * cw).round();
+                for p in bar.iter().filter(|p| p.kind == annotate::PartKind::Hint) {
+                    let w = ui::text_width(&self.glyphs, &p.text);
+                    if x + w > right - (16.0 * s).round() {
+                        break;
+                    }
+                    ui::text(&mut overlay, &mut self.glyphs, x, y, &p.text, ui::alpha(fg_default, 0.4), w + cw, 0);
+                    x += w + (16.0 * s).round();
+                }
+            }
             if bottom > top + 1 {
                 shift[top + 1..bottom].fill(((MESSAGE_INDENT * cw).round(), 0));
             }
         }
-        let prompt_rows = input.filter(|_| moved.is_some());
+        let card_x = ox - (10.0 * s).round();
+        let card_w = (self.cols as f32 + RESERVE_COLS) * cw + (20.0 * s).round();
+        let indent = (MESSAGE_INDENT * cw).round();
+        // Command suggestions: a floating card above the prompt, one row per command, the selected one on a pill.
+        // Wrapped descriptions are cut to one row; the card clears the mode chips.
+        let mut ellipsis: Vec<(usize, usize)> = Vec::new();
+        if let Some(sg) = &suggest {
+            // Command names line up with the typed text of the prompt (column 2, shifted).
+            shift[sg.first..=sg.last].fill((((MESSAGE_INDENT + 2.0 - sg.cmd_col as f32) * cw).round(), 0));
+            row_hidden[sg.first..=sg.last].fill(true);
+            let raise = usize::from(moved.is_some());
+            let base = (sg.last + 1).saturating_sub(sg.items.len() + raise);
+            for (k, &r) in sg.items.iter().enumerate() {
+                row_hidden[r] = false;
+                row_dy[r] = (base + k) as f32 * ch - r as f32 * ch;
+                let next = sg.items.get(k + 1).copied().unwrap_or(sg.last + 1);
+                if next > r + 1 {
+                    if let Some((_, end)) = annotate::text_span(&grid[r]) {
+                        ellipsis.push((r, end));
+                    }
+                }
+            }
+            let pad = (ch * 0.4).round();
+            let r = [card_x, oy + base as f32 * ch - pad, card_w, sg.items.len() as f32 * ch + 2.0 * pad];
+            let ring = s.max(1.0).round();
+            let radius = (10.0 * s).round();
+            self.term_instances.push(ui::rounded([r[0] - ring, r[1] - ring, r[2] + 2.0 * ring, r[3] + 2.0 * ring], radius + ring, ui::alpha(fg_default, 0.12)));
+            self.term_instances.push(ui::rounded(r, radius, to_linear4(theme.panel, 0.98)));
+            if let Some((a, _)) = sg.selected {
+                let inset = (6.0 * s).round();
+                let pill = [r[0] + inset, oy + a as f32 * ch + row_dy[a], r[2] - 2.0 * inset, ch];
+                self.term_instances.push(ui::rounded(pill, (6.0 * s).round(), to_linear4(accent, 0.16)));
+            }
+        }
+        // Agent list: one soft card, the agent on view on a pill. It takes the free mode row.
+        let lift = if moved.is_some() { ch } else { 0.0 };
+        if let (Some(a0), Some(a1)) = (agents.first(), agents.last()) {
+            for a in &agents {
+                shift[a.row] = (indent, 0);
+            }
+            let pad = (ch * 0.3).round();
+            let x0 = ox + (a0.dot as f32 - 1.0) * cw + indent;
+            let r = [x0, oy + a0.row as f32 * ch - pad - lift, card_x + card_w - (12.0 * s).round() - x0, (a1.row - a0.row + 1) as f32 * ch + 2.0 * pad];
+            self.term_instances.push(ui::rounded(r, (8.0 * s).round(), ui::alpha(fg_default, 0.04)));
+            for a in agents.iter().filter(|a| a.current) {
+                let inset = (4.0 * s).round();
+                let pill = [r[0] + inset, oy + a.row as f32 * ch - lift, r[2] - 2.0 * inset, ch];
+                self.term_instances.push(ui::rounded(pill, (5.0 * s).round(), to_linear4(accent, 0.12)));
+            }
+        }
+        // Selection menus: a soft card, the selected option on a pill, numbers in badges, drawn checkboxes.
+        let menus = choices::menus(&grid);
+        let mut menu_at: Vec<Option<(usize, usize)>> = vec![None; n];
+        for (m, menu) in menus.iter().enumerate() {
+            for (k, it) in menu.items.iter().enumerate() {
+                menu_at[it.row..=it.last].fill(Some((m, k)));
+            }
+            let cell_x = |r: usize, c: usize| ox + c as f32 * cw + if c >= shift[r].1 { shift[r].0 } else { 0.0 };
+            let row_y = |r: usize| oy + r as f32 * ch + row_dy[r];
+            let pad = (ch * 0.3).round();
+            let x0 = (cell_x(menu.first, menu.marker) - (0.5 * cw).round()).max(card_x);
+            let card = [x0, row_y(menu.first) - pad, frame_right - x0, (menu.last - menu.first + 1) as f32 * ch + 2.0 * pad];
+            self.term_instances.push(ui::rounded(card, (8.0 * s).round(), ui::alpha(fg_default, 0.04)));
+            let sel = &menu.items[menu.selected];
+            let inset = (4.0 * s).round();
+            let pill = [card[0] + inset, row_y(sel.row), card[2] - 2.0 * inset, (sel.last - sel.row + 1) as f32 * ch];
+            self.term_instances.push(ui::rounded(pill, (6.0 * s).round(), to_linear4(accent, 0.14)));
+            for (k, it) in menu.items.iter().enumerate() {
+                let on = k == menu.selected;
+                let y = row_y(it.row);
+                let digits: String = (it.num.0..it.num.1).map(|c| grid[it.row][c].c).collect();
+                let d = (ch * 0.78).round();
+                let (xa, xb) = (cell_x(it.row, it.num.0), cell_x(it.row, it.num.1 + 1));
+                let w = (ui::styled_width(&self.glyphs, &digits, STYLE_BOLD) + (0.7 * cw).round()).max(d);
+                let badge = [((xa + xb - w) * 0.5).round(), y + ((ch - d) * 0.5).round(), w, d];
+                let badge_bg = if on { to_linear4(accent, 0.9) } else { ui::alpha(fg_default, 0.1) };
+                self.term_instances.push(ui::rounded(badge, (d * 0.5).round(), badge_bg));
+                let digit_fg = if on { to_linear4(default_bg, 1.0) } else { ui::alpha(fg_default, 0.7) };
+                ui::text_centered(&mut overlay, &mut self.glyphs, badge, y, &digits, digit_fg, STYLE_BOLD);
+                if let Some((c, cells, checked)) = it.check {
+                    let b = (ch * 0.62).round();
+                    let (xa, xb) = (cell_x(it.row, c), cell_x(it.row, c + cells));
+                    let bx = [((xa + xb - b) * 0.5).round(), y + ((ch - b) * 0.5).round(), b, b];
+                    if checked {
+                        self.term_instances.push(ui::rounded(bx, (3.0 * s).round(), to_linear4(accent, 1.0)));
+                        ui::glyph_centered(&mut overlay, &mut self.glyphs, bx, '✓', to_linear4(default_bg, 1.0), STYLE_BOLD);
+                    } else {
+                        self.term_instances.push(ui::rounded(bx, (3.0 * s).round(), ui::alpha(fg_default, if on { 0.24 } else { 0.14 })));
+                    }
+                }
+            }
+        }
+        // Queued messages: a faint card with a dim bar; the status row becomes a "Queued" chip and quiet hints.
+        let mut no_queue = in_code.clone();
+        if let Some((t, b)) = input {
+            no_queue[t..=b].fill(true);
+        }
+        let queued = queued::queued(&grid, &no_queue);
+        let mut queued_dim = vec![false; n];
+        for q in &queued {
+            row_hidden[q.row] = true;
+            // A message Claude draws as a user block keeps that card.
+            let own = (q.first..q.row).all(|r| user_bg[r].is_none());
+            if own {
+                queued_dim[q.first..q.row].fill(true);
+                shift[q.first..q.row].fill((indent, 0));
+                let pad = |r: Option<usize>| (ch * if blank(r) { 0.35 } else { 0.1 }).round();
+                let (top, bottom) = (pad(q.first.checked_sub(1)), pad(Some(q.row + 1)));
+                let card = [
+                    ox - (4.0 * s).round(),
+                    oy + q.first as f32 * ch - top,
+                    (self.cols as f32 + RESERVE_COLS) * cw + (4.0 * s).round(),
+                    (q.row - q.first + 1) as f32 * ch + top + bottom,
+                ];
+                self.term_instances.push(ui::rounded(card, (8.0 * s).round(), to_linear4(accent, 0.045)));
+                let bar = (2.5 * s).round().max(2.0);
+                let bar_rect = [card[0] + (9.0 * s).round(), card[1] + (6.0 * s).round(), bar, card[3] - (12.0 * s).round()];
+                self.term_instances.push(ui::rounded(bar_rect, bar * 0.5, to_linear4(accent, 0.35)));
+            }
+            let y = oy + q.row as f32 * ch + row_dy[q.row];
+            let x = ox + q.text_col as f32 * cw + indent;
+            let pad = (7.0 * s).round();
+            let w = ui::styled_width(&self.glyphs, &q.label, STYLE_BOLD);
+            let chip_h = (ch - 2.0 * s).round();
+            let chip = [x, y + ((ch - chip_h) * 0.5).round(), w + 2.0 * pad, chip_h];
+            self.term_instances.push(ui::rounded(chip, (chip_h * 0.5).round(), to_linear4(accent, 0.16)));
+            ui::text(&mut overlay, &mut self.glyphs, x + pad, y, &q.label, to_linear4(accent, 1.0), w + cw, STYLE_BOLD);
+            let hx = chip[0] + chip[2] + (10.0 * s).round();
+            ui::text(&mut overlay, &mut self.glyphs, hx, y, &q.hint, ui::alpha(fg_default, 0.4), frame_right - hx, 0);
+        }
+        // Ordered list numbers get the accent, like the bullets.
+        let mut no_list = in_code.clone();
+        for menu in &menus {
+            no_list[menu.first..=menu.last].fill(true);
+        }
+        if let Some((t, b)) = input {
+            no_list[t..=b].fill(true);
+        }
+        let numbers = choices::numbered(&grid, &no_list);
         let prompt_dy = |row: usize| {
-            if prompt_rows.is_some_and(|(t, b)| row >= t && row <= b) {
-                (ch * 0.5).round()
+            if input.is_some_and(|(t, b)| row >= t && row <= b) {
+                (ch * PROMPT_MARGIN).round()
             } else {
                 0.0
             }
@@ -1117,12 +1394,12 @@ impl State {
                 continue;
             }
             let (dx, from) = shift[row];
-            let mut x = ox + col as f32 * cw + if col >= from { dx } else { 0.0 };
-            let mut y = oy + row as f32 * ch + prompt_dy(row);
-            if let Some((_, dst, mdx)) = moved.filter(|m| m.0 == row) {
-                x += mdx;
-                y = oy + dst as f32 * ch + prompt_dy(dst);
+            // The mode line is drawn as the bar of the prompt card.
+            if moved == Some(row) || row_hidden[row] || notice.as_ref().is_some_and(|n| n.row == row && n.hide.is_some_and(|(a, b)| col >= a && col <= b)) {
+                continue;
             }
+            let x = ox + col as f32 * cw + if col >= from { dx } else { 0.0 };
+            let y = oy + row as f32 * ch + prompt_dy(row) + row_dy[row] - if agents.iter().any(|a| a.row == row) { lift } else { 0.0 };
             let mut fg = resolve(theme, colors, v.fg, flags);
             if in_code[row] {
                 if let Some(slot) = annotate::syntax_slot(v.fg) {
@@ -1147,6 +1424,65 @@ impl State {
                 // The card replaces the rules of the input box.
                 c = ' ';
             }
+            // Popups use the theme text color: commands and names full, descriptions and states dim.
+            let mut fg_a = 1.0;
+            let mut bold = false;
+            let text_fg = theme.colors[theme::FOREGROUND];
+            if numbers.iter().any(|&(r, a, d)| r == row && col >= a && col <= d) {
+                fg = accent;
+                bold = true;
+            }
+            if let Some(sg) = suggest.as_ref().filter(|sg| row >= sg.first && row <= sg.last) {
+                let selected = sg.selected.is_some_and(|(a, b)| row >= a && row <= b);
+                fg = if selected && col < sg.desc_col { accent } else { text_fg };
+                if c == '❯' {
+                    c = ' ';
+                } else if ellipsis.contains(&(row, col)) {
+                    c = '…';
+                    fg_a = if selected { 0.85 } else { 0.5 };
+                } else if col >= sg.desc_col {
+                    fg_a = if selected { 0.85 } else { 0.5 };
+                } else {
+                    bold = selected;
+                }
+            } else if let Some(a) = agents.iter().find(|a| a.row == row) {
+                let within = |span: Option<(usize, usize)>| span.is_some_and(|(x, y)| col >= x && col <= y);
+                let lit = a.busy || a.current;
+                fg = text_fg;
+                if col == a.dot {
+                    fg = if lit { accent } else { text_fg };
+                    fg_a = if lit { 1.0 } else { 0.4 };
+                } else if col <= a.name_end {
+                    bold = true;
+                } else if within(a.desc) {
+                    fg_a = 0.6;
+                } else if within(a.status) {
+                    fg = if a.busy { accent } else { text_fg };
+                    fg_a = if a.busy { 0.9 } else { 0.4 };
+                }
+            } else if let Some((m, k)) = menu_at[row] {
+                // Marker, number and checkbox text give way to the shapes drawn above.
+                let (menu, it) = (&menus[m], &menus[m].items[k]);
+                let on = k == menu.selected;
+                let head = row == it.row;
+                let num = head && col >= it.num.0 && col <= it.num.1;
+                let check = head && it.check.is_some_and(|(a, w, _)| col >= a && col < a + w);
+                fg = text_fg;
+                if (head && col == menu.marker) || num || check {
+                    c = ' ';
+                } else if head && col >= it.label {
+                    if on {
+                        fg = accent;
+                        bold = true;
+                    }
+                } else if !head {
+                    fg_a = if on { 0.75 } else { 0.5 };
+                }
+            }
+            if queued_dim[row] {
+                fg = if c == '❯' { accent } else { text_fg };
+                fg_a = 0.55;
+            }
             if flags.contains(Flags::INVERSE) {
                 std::mem::swap(&mut fg, &mut bg);
                 bg_default = false;
@@ -1164,7 +1500,7 @@ impl State {
             if hide {
                 continue;
             }
-            if block_cursor && row as i32 == cursor_row && col == cursor_col {
+            if block_cursor && row as i32 == crow && col == cursor_col {
                 fg = default_bg;
             }
             if let Some(q) = annotate::block_quadrants(c) {
@@ -1180,13 +1516,13 @@ impl State {
                     }
                 }
             } else if c != ' ' && c != '\0' && !flags.contains(Flags::HIDDEN) {
-                let style = (flags.contains(Flags::BOLD) as u8 * STYLE_BOLD) | (flags.contains(Flags::ITALIC) as u8 * STYLE_ITALIC);
+                let style = ((flags.contains(Flags::BOLD) || bold) as u8 * STYLE_BOLD) | (flags.contains(Flags::ITALIC) as u8 * STYLE_ITALIC);
                 if let Some(g) = self.glyphs.get(c, style) {
                     overlay.push(Instance {
                         pos: [x + g.left, y + g.top],
                         size: [g.atlas[2], g.atlas[3]],
                         uv: g.atlas,
-                        color: to_linear4(fg, 1.0),
+                        color: to_linear4(fg, fg_a),
                         kind: if g.color { KIND_COLOR } else { KIND_MASK },
                         _pad: [0; 3],
                     });
@@ -1212,12 +1548,12 @@ impl State {
             self.term_instances.push(ui::rounded(chip, (4.0 * s).round(), ui::alpha(fg_default, if hot { 0.12 } else { 0.05 })));
         }
         // Artifact links: a chip in place of the URL.
-        for (i, l) in links.iter().enumerate().filter(|(_, l)| l.artifact) {
+        for l in links.iter().filter(|l| l.artifact) {
             let (dx, from) = shift[l.row];
             let x = ox + l.start as f32 * cw + if l.start >= from { dx } else { 0.0 };
             let w = (l.end - l.start) as f32 * cw;
             let y = oy + l.row as f32 * ch;
-            let hot = self.link_hover == Some(i);
+            let hot = Some(&l.url) == hover_url.as_ref();
             let chip = [x, y + (1.0 * s).round(), w, ch - (2.0 * s).round()];
             overlay.push(ui::rounded(
                 chip,
@@ -1236,13 +1572,21 @@ impl State {
                 STYLE_BOLD,
             );
         }
-        self.links = links;
-        self.row_shift = shift;
+        // Clicks and hover use screen rows.
+        self.links = links
+            .into_iter()
+            .filter(|l| l.row >= pad && l.row < pad + self.rows)
+            .map(|mut l| {
+                l.row -= pad;
+                l
+            })
+            .collect();
+        self.row_shift = shift[pad..pad + self.rows].to_vec();
 
         self.cursor_visible = cursor.shape != CursorShape::Hidden && cursor_row >= 0 && content.mode.contains(TermMode::SHOW_CURSOR);
         let (sdx, sfrom) = usize::try_from(cursor_row).ok().and_then(|r| self.row_shift.get(r).copied()).unwrap_or((0.0, 0));
         let cx = ox + cursor_col as f32 * cw + if cursor_col >= sfrom { sdx } else { 0.0 };
-        let cy = oy + cursor_row as f32 * ch + if cursor_row >= 0 { prompt_dy(cursor_row as usize) } else { 0.0 };
+        let cy = oy + crow as f32 * ch + if crow >= 0 { prompt_dy(crow as usize) } else { 0.0 };
         let thin = (ch / 9.0).max(2.0).round();
         self.cursor_target = match cursor.shape {
             CursorShape::Beam => [cx, cy, thin, ch],
@@ -1254,6 +1598,27 @@ impl State {
         self.term_instances.push(rect(0.0, 0.0, 0.0, 0.0, [0.0; 4]));
         self.term_instances.extend(overlay);
         drop(term);
+
+        // The scrolling region: screen rows above the prompt (or its suggestions).
+        let region_rows = input_top.saturating_sub(pad).min(self.rows);
+        let screen_y = oy + pad as f32 * ch;
+        self.region_px = (screen_y, screen_y + region_rows as f32 * ch);
+        let texts: Vec<String> = grid[pad..pad + region_rows]
+            .iter()
+            .map(|r| r.iter().map(|c| if c.c == '\0' { ' ' } else { c.c }).collect::<String>().trim_end().to_string())
+            .collect();
+        let wheel = self.app_wheel_at.is_some_and(|t| t.elapsed() < Duration::from_millis(500));
+        if wheel && self.smooth_scroll && self.scroll_frac == 0.0 {
+            if let Some(shift) = annotate::vertical_shift(&self.prev_rows, &texts) {
+                let limit = region_rows as f32 * ch;
+                self.app_frac = (self.app_frac - shift as f32 * ch).clamp(-limit, limit);
+                self.app_shift = shift;
+                self.app_old = std::mem::take(&mut self.prev_instances);
+            }
+        }
+        self.prev_rows = texts;
+        let (rt, rb) = self.region_px;
+        self.prev_instances = self.term_instances.iter().filter(|i| in_region(i, rt, rb)).copied().collect();
 
         if self.glyphs.atlas_reset {
             // Atlas was cleared mid-frame: draw again with fresh glyphs next frame.
@@ -1271,15 +1636,13 @@ impl State {
             self.snap_cursor = false;
             self.cursor_smooth = self.cursor_target;
         }
-        // Typing moves the cursor one cell at a time: snap, a glide there smears the text.
+        // Typing moves the cursor one cell at a time: a very short glide stays fluid without smearing the text.
         let (dx, dy) = (
             self.cursor_target[0] - self.cursor_smooth[0],
             self.cursor_target[1] - self.cursor_smooth[1],
         );
-        if dy.abs() < 0.5 && dx.abs() <= 2.5 * self.glyphs.cell_w {
-            self.cursor_smooth = self.cursor_target;
-        }
-        let k = 1.0 - (-dt * 28.0).exp();
+        let typing = dy.abs() < 0.5 && dx.abs() <= 2.5 * self.glyphs.cell_w;
+        let k = 1.0 - (-dt * if typing { CURSOR_EASE_TYPING } else { CURSOR_EASE }).exp();
         let mut moving = false;
         for i in 0..4 {
             let d = self.cursor_target[i] - self.cursor_smooth[i];
@@ -1294,9 +1657,20 @@ impl State {
             moving = true;
         }
         if self.scroll_frac != 0.0 {
-            self.scroll_frac -= self.scroll_frac * (1.0 - (-dt * 16.0).exp());
+            self.scroll_frac -= self.scroll_frac * (1.0 - (-dt * SCROLL_EASE).exp());
             if self.scroll_frac.abs() < 0.5 {
                 self.scroll_frac = 0.0;
+            }
+            moving = true;
+        } else if self.scroll_pad > 0 {
+            self.dirty = true;
+            moving = true;
+        }
+        if self.app_frac != 0.0 {
+            self.app_frac -= self.app_frac * (1.0 - (-dt * SCROLL_EASE).exp());
+            if self.app_frac.abs() < 0.5 {
+                self.app_frac = 0.0;
+                self.app_old.clear();
             }
             moving = true;
         }
@@ -1507,7 +1881,35 @@ impl App {
         );
         drop(rows);
         st.renderer.set_clip(Some((list_start as u32, list_end as u32, layout.list_clip())));
-        if st.scroll_frac == 0.0 {
+        if st.app_frac != 0.0 && st.scroll_frac == 0.0 && st.scroll_pad == 0 {
+            // The app scrolled itself: the region above the prompt eases from its old place,
+            // and the band it reveals shows the screen before the move.
+            let (rt, rb) = st.region_px;
+            let w = st.renderer.size().0;
+            let x0 = st.sidebar_px();
+            let dy = st.app_frac.round();
+            let start = st.frame_instances.len();
+            for i in st.term_instances.iter().filter(|i| in_region(i, rt, rb)) {
+                let mut i = *i;
+                i.pos[1] += dy;
+                st.frame_instances.push(i);
+            }
+            let end = st.frame_instances.len();
+            st.renderer.add_clip(start as u32, end as u32, [x0, rt, w - x0, rb - rt]);
+            let (gy, gh) = if st.app_shift > 0 { (rb + dy, -dy) } else { (rt, dy) };
+            if gh > 0.0 {
+                let old_dy = (st.app_frac + st.app_shift as f32 * st.glyphs.cell_h).round();
+                let start = st.frame_instances.len();
+                for i in &st.app_old {
+                    let mut i = *i;
+                    i.pos[1] += old_dy;
+                    st.frame_instances.push(i);
+                }
+                let end = st.frame_instances.len();
+                st.renderer.add_clip(start as u32, end as u32, [x0, gy, w - x0, gh]);
+            }
+            st.frame_instances.extend(st.term_instances.iter().filter(|i| !in_region(i, rt, rb)));
+        } else if st.scroll_frac == 0.0 && st.scroll_pad == 0 {
             st.frame_instances.extend_from_slice(&st.term_instances);
         } else {
             // Whole pixels keep the text crisp; rows pushed under the title strip are not drawn.
@@ -1546,6 +1948,10 @@ impl App {
             st.quick_hover,
             scale,
         );
+        if let (Some(r), Some(found)) = (st.update_rect(), st.update.as_ref()) {
+            let label = quick::update_label(found);
+            quick::draw_update(&mut st.frame_instances, &mut st.glyphs, r, &label, accent, st.update_hover, scale);
+        }
         if st.settings_open {
             let l = st.settings_layout(self.themes.len());
             let view = settings::View {
@@ -1557,6 +1963,7 @@ impl App {
                 cleartype: self.config.cleartype,
                 sound: self.config.sound,
                 sound_wait_all: self.config.sound_wait_all,
+                auto_update: self.config.auto_update,
                 folder: self
                     .config
                     .base_dir
@@ -1567,7 +1974,8 @@ impl App {
                 hover: st.settings_hover,
                 accent: accent,
             };
-            settings::draw(&mut st.frame_instances, &mut st.glyphs, &self.themes, &l, [w, h], &view);
+            let (a, b) = settings::draw(&mut st.frame_instances, &mut st.glyphs, &self.themes, &l, [w, h], &view);
+            st.renderer.add_clip(a as u32, b as u32, l.card);
         }
         if let Some(m) = &st.launcher {
             let l = launcher::Layout::new(m, (w, h), st.window.scale_factor() as f32, &st.glyphs);
@@ -1711,6 +2119,10 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let next_id = tabs.len() as u64;
 
+        if self.config.auto_update {
+            self.update_started = true;
+            update::spawn(self.event_proxy.clone());
+        }
         self.state = Some(State {
             proxy: self.event_proxy.clone(),
             window,
@@ -1727,6 +2139,9 @@ impl ApplicationHandler<UserEvent> for App {
             settings_open: false,
             settings_hover: None,
             quick_hover: false,
+            settings_scroll: 0.0,
+            update: None,
+            update_hover: false,
             chrome_hover: None,
             last_strip_click: Instant::now() - Duration::from_secs(1),
             list_scroll: 0.0,
@@ -1736,6 +2151,15 @@ impl ApplicationHandler<UserEvent> for App {
             smooth_scroll: self.config.smooth_scroll,
             color_fade: self.config.color_fade,
             scroll_frac: 0.0,
+            scroll_pad: 0,
+            wheel_acc: 0.0,
+            app_wheel_at: None,
+            app_frac: 0.0,
+            app_shift: 0,
+            app_old: Vec::new(),
+            prev_rows: Vec::new(),
+            prev_instances: Vec::new(),
+            region_px: (0.0, 0.0),
             cursor_icon: CursorIcon::Default,
             accent_from: to_linear4(TAB_COLORS[0], 1.0),
             accent_to: to_linear4(TAB_COLORS[0], 1.0),
@@ -1775,7 +2199,14 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(st) = self.state.as_mut() else {
             return;
         };
-        let UserEvent::Term(id, event) = event;
+        let (id, event) = match event {
+            UserEvent::Term(id, event) => (id, event),
+            UserEvent::Update(found) => {
+                log_line(&format!("update {} installed={}", found.version, found.installed));
+                st.update = Some(found);
+                return st.window.request_redraw();
+            }
+        };
         let Some(index) = st.tabs.iter().position(|t| t.id == id) else {
             return;
         };
@@ -1797,7 +2228,15 @@ impl ApplicationHandler<UserEvent> for App {
                 st.window.request_redraw();
             }
             TermEvent::Title(t) => {
-                st.tabs[index].title = clean_title(&t);
+                st.tabs[index].title_busy = match t.trim_start().chars().next() {
+                    Some(c) if ('\u{2800}'..='\u{28FF}').contains(&c) => Some(true),
+                    Some('✳') => Some(false),
+                    _ => None,
+                };
+                // Claude shows its generic title until a new turn names the topic: keep the restored one.
+                if !is_generic_claude_title(&t) {
+                    st.tabs[index].title = clean_title(&t);
+                }
                 if is_active {
                     st.refresh_title();
                 }
@@ -2035,7 +2474,16 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if st.settings_open || st.menu.is_some() {
+                if st.settings_open {
+                    let px = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y * st.glyphs.cell_h * 3.0,
+                        MouseScrollDelta::PixelDelta(p) => p.y as f32,
+                    };
+                    let max = st.settings_layout(self.themes.len()).max_scroll;
+                    st.settings_scroll = (st.settings_scroll - px).clamp(0.0, max);
+                    return st.window.request_redraw();
+                }
+                if st.menu.is_some() {
                     return;
                 }
                 if (st.mouse_px.x as f32) < st.sidebar_px() {
@@ -2048,11 +2496,13 @@ impl ApplicationHandler<UserEvent> for App {
                     st.list_scroll_target = (st.list_scroll_target - px).clamp(0.0, max);
                     return st.window.request_redraw();
                 }
-                let lines = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => (y * 3.0).round() as i32,
-                    MouseScrollDelta::PixelDelta(p) => (p.y as f32 / st.glyphs.cell_h).round() as i32,
+                st.wheel_acc += match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y * 3.0,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / st.glyphs.cell_h,
                 };
-                st.scroll(lines);
+                let lines = st.wheel_acc.trunc();
+                st.wheel_acc -= lines;
+                st.scroll(lines as i32);
             }
             WindowEvent::CursorLeft { .. } => {
                 st.hover = None;
@@ -2132,6 +2582,15 @@ impl ApplicationHandler<UserEvent> for App {
                         return st.set_cursor_icon(CursorIcon::Default);
                     }
                     _ => {}
+                }
+                let on_update = st.on_update(position.x as f32, position.y as f32);
+                if on_update != st.update_hover {
+                    st.update_hover = on_update;
+                    st.window.request_redraw();
+                }
+                if on_update && st.mouse_down.is_none() && !st.selecting {
+                    st.set_cursor_icon(CursorIcon::Pointer);
+                    return;
                 }
                 let on_quick = st.on_quick(position.x as f32, position.y as f32);
                 if on_quick != st.quick_hover {
@@ -2290,7 +2749,7 @@ impl ApplicationHandler<UserEvent> for App {
                             st.persist();
                             return event_loop.exit();
                         }
-                        Some(chrome::Hit::Drag) if !st.on_quick(x, y) => {
+                        Some(chrome::Hit::Drag) if !st.on_quick(x, y) && !st.on_update(x, y) => {
                             let now = Instant::now();
                             if now.duration_since(st.last_strip_click) < DOUBLE_CLICK {
                                 st.window.set_maximized(!maximized);
@@ -2302,6 +2761,16 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                         _ => {}
                     }
+                }
+                // Update chip: restart into the installed version, or open the release page.
+                if !st.settings_open && pressed && button == MouseButton::Left && st.on_update(st.mouse_px.x as f32, st.mouse_px.y as f32) {
+                    if st.update.as_ref().is_some_and(|f| f.installed) {
+                        st.persist();
+                        update::restart();
+                        return event_loop.exit();
+                    }
+                    annotate::open_url(update::RELEASES);
+                    return;
                 }
                 // Top-right quick action: advance the active session to its next triage step.
                 if !st.settings_open && pressed && button == MouseButton::Left && st.on_quick(st.mouse_px.x as f32, st.mouse_px.y as f32) {
@@ -2354,6 +2823,14 @@ impl ApplicationHandler<UserEvent> for App {
                             self.config.sound = !self.config.sound;
                             config::save("sound", if self.config.sound { "true" } else { "false" });
                             st.window.request_redraw();
+                        }
+                        settings::Hit::AutoUpdate => {
+                            self.config.auto_update = !self.config.auto_update;
+                            config::save("auto_update", if self.config.auto_update { "true" } else { "false" });
+                            if self.config.auto_update && !self.update_started {
+                                self.update_started = true;
+                                update::spawn(self.event_proxy.clone());
+                            }
                         }
                         settings::Hit::SoundWaitAll => {
                             self.config.sound_wait_all = !self.config.sound_wait_all;
@@ -2527,6 +3004,7 @@ fn main() {
         themes,
         theme,
         state: None,
+        update_started: false,
     };
     let _ = event_loop.run_app(&mut app);
     // Frozen children would survive the console close as suspended zombies.

@@ -10,6 +10,8 @@ pub struct Config {
     pub color_fade: bool,
     pub sound: bool,
     pub sound_wait_all: bool,
+    /// Installs new releases from GitHub in the background.
+    pub auto_update: bool,
     /// ClearType text (subpixel, RGB-stripe LCD only). Off by default: it fringes on OLED panels.
     pub cleartype: bool,
     /// Working folder of new sessions. None = the folder DW Terminal started in.
@@ -32,6 +34,7 @@ smooth_scroll = true
 color_fade = true
 sound = true
 sound_wait_all = false
+auto_update = true
 # Folders: favorites and recents are separated by |
 base_dir =
 favorites =
@@ -53,6 +56,7 @@ pub fn load() -> Config {
         color_fade: true,
         sound: true,
         sound_wait_all: false,
+        auto_update: true,
         cleartype: false,
         base_dir: None,
         favorites: Vec::new(),
@@ -83,6 +87,7 @@ pub fn load() -> Config {
             "color_fade" => cfg.color_fade = value != "false",
             "sound" => cfg.sound = value != "false",
             "sound_wait_all" => cfg.sound_wait_all = value == "true",
+            "auto_update" => cfg.auto_update = value != "false",
             "cleartype" => cfg.cleartype = value != "false",
             "base_dir" if !value.is_empty() => cfg.base_dir = Some(PathBuf::from(value)),
             "favorites" => cfg.favorites = split_list(value),

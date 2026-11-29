@@ -55,7 +55,8 @@ pub struct Renderer {
     instance_cap: usize,
     instance_count: u32,
     /// Instance range drawn under a scissor rect (the scrolling session list).
-    clip: Option<(u32, u32, [u32; 4])>,
+    /// Instance ranges drawn through a scissor rect, sorted by start.
+    clips: Vec<(u32, u32, [u32; 4])>,
     window: Arc<Window>,
     /// Dual-source blending is available: glyphs can use subpixel coverage.
     pub subpixel: bool,
@@ -292,7 +293,7 @@ impl Renderer {
             instance_buf,
             instance_cap,
             instance_count: 0,
-            clip: None,
+            clips: Vec::new(),
             window,
             subpixel,
         }
@@ -357,15 +358,23 @@ impl Renderer {
         self.instance_count = instances.len() as u32;
     }
 
+    /// Replaces the clipped ranges with one range, or none.
     pub fn set_clip(&mut self, clip: Option<(u32, u32, [f32; 4])>) {
+        self.clips.clear();
+        if let Some((a, b, r)) = clip {
+            self.add_clip(a, b, r);
+        }
+    }
+
+    /// Clips instances a..b to the rect r; ranges must not overlap.
+    pub fn add_clip(&mut self, a: u32, b: u32, r: [f32; 4]) {
         let (w, h) = (self.config.width as f32, self.config.height as f32);
-        self.clip = clip.map(|(a, b, r)| {
-            let x = r[0].clamp(0.0, w);
-            let y = r[1].clamp(0.0, h);
-            let rw = (r[0] + r[2]).clamp(x, w) - x;
-            let rh = (r[1] + r[3]).clamp(y, h) - y;
-            (a, b, [x as u32, y as u32, rw as u32, rh as u32])
-        });
+        let x = r[0].clamp(0.0, w);
+        let y = r[1].clamp(0.0, h);
+        let rw = (r[0] + r[2]).clamp(x, w) - x;
+        let rh = (r[1] + r[3]).clamp(y, h) - y;
+        self.clips.push((a, b, [x as u32, y as u32, rw as u32, rh as u32]));
+        self.clips.sort_by_key(|c| c.0);
     }
 
     pub fn render(&mut self, globals: &Globals) {
@@ -407,16 +416,18 @@ impl Renderer {
             if self.instance_count > 0 {
                 pass.set_pipeline(&self.cell_pipeline);
                 pass.set_vertex_buffer(0, self.instance_buf.slice(..));
-                match self.clip {
-                    Some((a, b, r)) if b <= self.instance_count => {
-                        pass.draw(0..4, 0..a);
-                        pass.set_scissor_rect(r[0], r[1], r[2], r[3]);
-                        pass.draw(0..4, a..b);
-                        pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
-                        pass.draw(0..4, b..self.instance_count);
+                let mut next = 0;
+                for &(a, b, r) in self.clips.iter().filter(|c| c.1 <= self.instance_count) {
+                    if a < next {
+                        continue;
                     }
-                    _ => pass.draw(0..4, 0..self.instance_count),
+                    pass.draw(0..4, next..a);
+                    pass.set_scissor_rect(r[0], r[1], r[2], r[3]);
+                    pass.draw(0..4, a..b);
+                    pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
+                    next = b;
                 }
+                pass.draw(0..4, next..self.instance_count);
             }
         }
         self.queue.submit(Some(encoder.finish()));

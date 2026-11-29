@@ -30,7 +30,7 @@ works, which one waits for you, and what is left to test.
   until you open it. The taskbar icon flashes.
 - An optional chime when a task finishes and the window is in the background, or only when all
   tasks are done. It plays the Windows notification sound; to use your own, put a 16-bit PCM WAV at
-  `assets/done.wav` before you build.
+  `%APPDATA%\DWTerminal\done.wav`.
 
 ### Organize the work
 - Right-click a tab to mark it **To test**, **Done** or **Set aside**. Marked tabs move into groups
@@ -40,7 +40,10 @@ works, which one waits for you, and what is left to test.
 
 ### Reading Claude
 - Code blocks and `Update` diffs in framed panels with an accent bar.
-- Your messages in soft cards; the prompt in a rounded panel, with the mode on the same line.
+- Your messages in soft cards; the prompt in a rounded panel.
+- The mode line in compact chips above the prompt: `⏵⏵ auto`, `← 1 agent`, next to the effort.
+- Command suggestions (`/`) in a floating card, the selected command highlighted.
+- Agent teams: the list of teammates in one card, with who works, who idles and the token count.
 - URLs and file paths (`C:\...\report.html`, `src/main.rs:120`) open on click, even when they wrap.
 - Inline code (`BL.Test.Sum`) is selected and copied in one click.
 - Artifact links show as chips.
@@ -54,11 +57,28 @@ works, which one waits for you, and what is left to test.
 
 1. Install [Claude Code](https://docs.claude.com/en/docs/claude-code/setup) so that `claude` runs in
    a terminal.
-2. Download `dw-terminal.exe` from the [latest release](../../releases/latest) (Windows 10/11, x64).
-3. Run it. It opens a Claude session in the folder set in **Settings → Claude folder**.
+2. Download `DW-Terminal-Setup.exe` from the [latest release](../../releases/latest) (Windows 10/11,
+   x64) and run it.
+3. Open **DW Terminal** from the Start menu or the desktop. It opens a Claude session in the folder set
+   in **Settings → Claude folder** (your user folder by default).
 
-`dw-terminal.exe <program> [args]` runs another program instead, for example
+The setup installs for your user account only, without administrator rights, in
+`%LOCALAPPDATA%\Programs\DW Terminal`. It adds a Start menu shortcut, a desktop shortcut and an
+entry in **Settings → Apps** to uninstall. To update, run a newer setup: it replaces the program and
+keeps your sessions. Uninstalling keeps your settings and sessions in `%APPDATA%\DWTerminal`.
+`DW-Terminal-Setup.exe /S` installs without dialogs.
+
+**Portable:** download `dw-terminal.exe` instead and run it from any folder.
+
+`dw-terminal.exe <program> [args]` runs another program instead of Claude, for example
 `dw-terminal.exe pwsh`.
+
+## Updates
+
+The installed version checks GitHub for a new release 20 seconds after start, then every 6 hours.
+When one exists, it downloads and installs it in the background, then shows **Restart to update** in
+the title bar. Your sessions come back after the restart. A portable copy only shows that a new
+version is available. Turn it off in **Settings → Automatic updates**.
 
 ## Shortcuts
 
@@ -85,9 +105,12 @@ Requires Rust 1.85 or later.
 
 ```
 cargo build --release
+cargo build --release --manifest-path installer/Cargo.toml
 ```
 
-The executable is `target\release\dw-terminal.exe`.
+The program is `target\release\dw-terminal.exe`. The setup is
+`installer\target\release\dw-terminal-setup.exe`: it embeds the program built by the first command
+(set `DW_TERMINAL_EXE` to embed another build).
 
 ## License
 

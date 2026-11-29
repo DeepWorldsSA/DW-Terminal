@@ -18,6 +18,7 @@ pub enum Hit {
     ClearType,
     Sound,
     SoundWaitAll,
+    AutoUpdate,
     Folder,
     Close,
     Card,
@@ -46,11 +47,15 @@ pub struct Layout {
     cleartype: Rect,
     sound: Rect,
     sound_all: Rect,
+    auto_update: Rect,
     footer_y: f32,
+    /// Scroll offset in px and its maximum: the card is never taller than the window.
+    pub scroll: f32,
+    pub max_scroll: f32,
 }
 
 impl Layout {
-    pub fn new(w: f32, h: f32, s: f32, cell_h: f32, theme_count: usize) -> Self {
+    pub fn new(w: f32, h: f32, s: f32, cell_h: f32, theme_count: usize, scroll: f32) -> Self {
         let margin = (MARGIN * s).round();
         let pad = (PAD * s).round();
         let inner = (INNER * s).round();
@@ -97,18 +102,25 @@ impl Layout {
         let sound = [pad, y, content_w, control_h];
         y += control_h + gap;
         let sound_all = [pad, y, content_w, control_h];
+        y += control_h + gap;
+        let auto_update = [pad, y, content_w, control_h];
         y += control_h + section;
         let footer_y = y;
         y += cell_h + pad;
 
-        let card_h = y;
+        let full_h = y;
+        let card_h = full_h.min(h - 2.0 * margin).max(cell_h * 4.0);
+        let max_scroll = (full_h - card_h).max(0.0);
+        let scroll = scroll.clamp(0.0, max_scroll).round();
         let ox = ((w - card_w) * 0.5).round();
-        let oy = ((h - card_h) * 0.5).round().max(margin);
+        let card_y = ((h - card_h) * 0.5).round().max(margin);
+        // Content moves up by the scroll offset; the card stays in place.
+        let oy = card_y - scroll;
         let shift = |r: Rect| [r[0] + ox, r[1] + oy, r[2], r[3]];
         Self {
             s,
             inner,
-            card: [ox, oy, card_w, card_h],
+            card: [ox, card_y, card_w, card_h],
             title_y: title_y + oy,
             close: [ox + card_w - pad - cell_h, oy + title_y, cell_h, cell_h],
             theme_label_y: theme_label_y + oy,
@@ -126,13 +138,19 @@ impl Layout {
             cleartype: shift(cleartype),
             sound: shift(sound),
             sound_all: shift(sound_all),
+            auto_update: shift(auto_update),
             footer_y: footer_y + oy,
+            scroll,
+            max_scroll,
         }
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Hit {
         if !inside(self.card, x, y) {
             return Hit::Outside;
+        }
+        if y < self.card[1] + (PAD * self.s * 0.5) || y > self.card[1] + self.card[3] - (PAD * self.s * 0.5) {
+            return Hit::Card;
         }
         if inside(self.close, x, y) {
             return Hit::Close;
@@ -161,6 +179,9 @@ impl Layout {
         if inside(self.sound_all, x, y) {
             return Hit::SoundWaitAll;
         }
+        if inside(self.auto_update, x, y) {
+            return Hit::AutoUpdate;
+        }
         if inside(self.cleartype, x, y) {
             return Hit::ClearType;
         }
@@ -184,12 +205,14 @@ pub struct View {
     pub cleartype: bool,
     pub sound: bool,
     pub sound_wait_all: bool,
+    pub auto_update: bool,
     pub folder: String,
     pub hover: Option<Hit>,
     pub accent: [f32; 4],
 }
 
-pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, themes: &[Theme], l: &Layout, screen: [f32; 2], v: &View) {
+/// Returns the instance range of the scrolling content, to clip to the card.
+pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, themes: &[Theme], l: &Layout, screen: [f32; 2], v: &View) -> (usize, usize) {
     let s = l.s;
     let current = &themes[v.theme];
     let fg = to_linear4(current.colors[FOREGROUND], 1.0);
@@ -209,6 +232,7 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, themes: &[Theme], 
         alpha(fg, 0.14),
     ));
     out.push(rounded(c, radius * 1.5, to_linear4(current.panel, 0.97)));
+    let content_start = out.len();
 
     text(out, glyphs, l.pad_x(), l.title_y, "Settings", fg, label_w, STYLE_BOLD);
     if hot(Hit::Close) {
@@ -415,8 +439,31 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, themes: &[Theme], 
         v.accent,
         fg,
     );
+    toggle_row(
+        out,
+        glyphs,
+        l,
+        l.auto_update,
+        "Automatic updates",
+        v.auto_update,
+        hot(Hit::AutoUpdate),
+        v.accent,
+        fg,
+    );
 
     text(out, glyphs, l.pad_x(), l.footer_y, "Esc to close", alpha(fg, 0.30), label_w, 0);
+    let content_end = out.len();
+
+    // Scroll bar: a thin thumb on the right edge when the content is taller than the card.
+    if l.max_scroll > 0.0 {
+        let inset = (6.0 * s).round();
+        let bar_w = (4.0 * s).round().max(3.0);
+        let track_h = c[3] - 2.0 * inset;
+        let thumb_h = (track_h * c[3] / (c[3] + l.max_scroll)).max(24.0 * s);
+        let thumb_y = c[1] + inset + (track_h - thumb_h) * (l.scroll / l.max_scroll);
+        out.push(rounded([c[0] + c[2] - inset - bar_w, thumb_y, bar_w, thumb_h], bar_w * 0.5, alpha(fg, 0.28)));
+    }
+    (content_start, content_end)
 }
 
 /// Label on the left, on/off switch on the right.
@@ -454,4 +501,22 @@ fn toggle_row(
         knob - inset,
         [1.0, 1.0, 1.0, 0.95],
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_fits_a_short_window_and_scrolls() {
+        let l = Layout::new(1280.0, 600.0, 1.0, 20.0, 5, 0.0);
+        assert!(l.card[1] >= 0.0 && l.card[1] + l.card[3] <= 600.0);
+        assert!(l.max_scroll > 0.0);
+        // Scrolled to the end, the last toggle sits inside the card.
+        let end = Layout::new(1280.0, 600.0, 1.0, 20.0, 5, 1e9);
+        assert_eq!(end.scroll, end.max_scroll);
+        assert!(end.auto_update[1] + end.auto_update[3] <= end.card[1] + end.card[3]);
+        // A tall window shows everything without scrolling.
+        assert_eq!(Layout::new(1280.0, 2000.0, 1.0, 20.0, 5, 50.0).max_scroll, 0.0);
+    }
 }

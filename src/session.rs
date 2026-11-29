@@ -12,6 +12,8 @@ use winit::event_loop::EventLoopProxy;
 
 pub enum UserEvent {
     Term(u64, Event),
+    /// A new version was found by the update thread.
+    Update(crate::update::Found),
 }
 
 /// Tags every terminal event with the id of the session that produced it.

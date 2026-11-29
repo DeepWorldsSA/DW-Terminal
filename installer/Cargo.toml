@@ -1,0 +1,21 @@
+[package]
+name = "dw-terminal-setup"
+description = "Installer for DW Terminal: per-user install, shortcuts and uninstaller"
+license = "MIT"
+repository = "https://github.com/DeepWorldsSA/DW-Terminal"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[build-dependencies]
+winresource = "0.1.34"
