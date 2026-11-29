@@ -1,14 +1,17 @@
-//! The "task finished" chime: %APPDATA%\DWTerminal\done.wav when present, else assets/done.wav
-//! embedded at build time, else the Windows notification sound.
+//! The "task finished" chime: the WAV chosen in the settings, else %APPDATA%\DWTerminal\done.wav,
+//! else assets/done.wav embedded at build time, else the Windows notification sound.
+
+use std::path::Path;
 
 #[cfg(done_sound)]
 static DONE: &[u8] = include_bytes!("../assets/done.wav");
 
 /// Plays the chime without blocking; a new call cuts the previous one.
-pub fn play_done() {
+pub fn play_done(chosen: Option<&Path>) {
     use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_NODEFAULT};
     // A user file survives updates, which replace the exe.
-    if let Some(file) = crate::config::data_dir().map(|d| d.join("done.wav")).filter(|f| f.is_file()) {
+    let user = crate::config::data_dir().map(|d| d.join("done.wav"));
+    if let Some(file) = chosen.map(Path::to_path_buf).filter(|f| f.is_file()).or(user.filter(|f| f.is_file())) {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Media::Audio::SND_FILENAME;
         let path: Vec<u16> = file.as_os_str().encode_wide().chain(std::iter::once(0)).collect();

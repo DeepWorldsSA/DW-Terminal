@@ -19,6 +19,12 @@ pub enum Hit {
     Sound,
     SoundWaitAll,
     AutoUpdate,
+    Usage,
+    TypeGlow,
+    EraseFade,
+    TypeColor,
+    SoundFile,
+    SoundReset,
     Folder,
     Close,
     Card,
@@ -47,6 +53,12 @@ pub struct Layout {
     cleartype: Rect,
     sound: Rect,
     sound_all: Rect,
+    sound_file: Rect,
+    sound_reset: Rect,
+    usage: Rect,
+    type_glow: Rect,
+    erase_fade: Rect,
+    type_color: Rect,
     auto_update: Rect,
     footer_y: f32,
     /// Scroll offset in px and its maximum: the card is never taller than the window.
@@ -103,6 +115,17 @@ impl Layout {
         y += control_h + gap;
         let sound_all = [pad, y, content_w, control_h];
         y += control_h + gap;
+        let sound_file = [pad, y, content_w, control_h];
+        let sound_reset = [pad + content_w - control_h, y, control_h, control_h];
+        y += control_h + gap;
+        let usage = [pad, y, content_w, control_h];
+        y += control_h + gap;
+        let type_glow = [pad, y, content_w, control_h];
+        y += control_h + gap;
+        let erase_fade = [pad, y, content_w, control_h];
+        y += control_h + gap;
+        let type_color = [pad, y, content_w, control_h];
+        y += control_h + gap;
         let auto_update = [pad, y, content_w, control_h];
         y += control_h + section;
         let footer_y = y;
@@ -138,6 +161,12 @@ impl Layout {
             cleartype: shift(cleartype),
             sound: shift(sound),
             sound_all: shift(sound_all),
+            sound_file: shift(sound_file),
+            sound_reset: shift(sound_reset),
+            usage: shift(usage),
+            type_glow: shift(type_glow),
+            erase_fade: shift(erase_fade),
+            type_color: shift(type_color),
             auto_update: shift(auto_update),
             footer_y: footer_y + oy,
             scroll,
@@ -179,6 +208,24 @@ impl Layout {
         if inside(self.sound_all, x, y) {
             return Hit::SoundWaitAll;
         }
+        if inside(self.sound_reset, x, y) {
+            return Hit::SoundReset;
+        }
+        if inside(self.sound_file, x, y) {
+            return Hit::SoundFile;
+        }
+        if inside(self.usage, x, y) {
+            return Hit::Usage;
+        }
+        if inside(self.type_glow, x, y) {
+            return Hit::TypeGlow;
+        }
+        if inside(self.erase_fade, x, y) {
+            return Hit::EraseFade;
+        }
+        if inside(self.type_color, x, y) {
+            return Hit::TypeColor;
+        }
         if inside(self.auto_update, x, y) {
             return Hit::AutoUpdate;
         }
@@ -189,6 +236,19 @@ impl Layout {
             return Hit::Folder;
         }
         Hit::Card
+    }
+
+    /// Slider track of the typed letter color: the right half of its row.
+    fn color_track(&self) -> Rect {
+        let a = self.type_color;
+        let h = (4.0 * self.s).round().max(3.0);
+        [a[0] + (a[2] * 0.5).round(), a[1] + ((a[3] - h) * 0.5).round(), (a[2] * 0.5).round() - 2.0 * self.inner, h]
+    }
+
+    /// Slider value under the mouse x, 0 to 1.
+    pub fn type_color_at(&self, x: f32) -> f32 {
+        let t = self.color_track();
+        ((x - t[0]) / t[2]).clamp(0.0, 1.0)
     }
 
     fn pad_x(&self) -> f32 {
@@ -206,6 +266,13 @@ pub struct View {
     pub sound: bool,
     pub sound_wait_all: bool,
     pub auto_update: bool,
+    pub usage: bool,
+    pub type_glow: bool,
+    pub erase_fade: bool,
+    /// Strength of the typed letter color, 0 to 1.
+    pub type_color: f32,
+    /// Chosen completion sound; None = the default chime.
+    pub sound_file: Option<String>,
     pub folder: String,
     pub hover: Option<Hit>,
     pub accent: [f32; 4],
@@ -439,6 +506,78 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, themes: &[Theme], 
         v.accent,
         fg,
     );
+    // Completion sound: the chosen file, "Change…", and a reset cross while a file is set.
+    let f = l.sound_file;
+    if hot(Hit::SoundFile) || hot(Hit::SoundReset) {
+        out.push(rounded(f, radius, alpha(fg, 0.06)));
+    }
+    let fy = f[1] + ((f[3] - ch) * 0.5).round();
+    let action = "Change…";
+    let action_w = crate::ui::text_width(glyphs, action);
+    let action_x = if v.sound_file.is_some() { l.sound_reset[0] - action_w } else { f[0] + f[2] - l.inner - action_w };
+    text(out, glyphs, action_x, fy, action, v.accent, action_w, STYLE_BOLD);
+    if v.sound_file.is_some() {
+        let r = l.sound_reset;
+        if hot(Hit::SoundReset) {
+            out.push(rounded(r, (5.0 * s).round(), alpha(fg, 0.10)));
+        }
+        text_centered(out, glyphs, r, fy, "×", if hot(Hit::SoundReset) { fg } else { dim }, 0);
+    }
+    let label = "Completion sound";
+    let label_end = f[0] + l.inner + crate::ui::text_width(glyphs, label);
+    text(out, glyphs, f[0] + l.inner, fy, label, fg, label_end - f[0], 0);
+    let name_x = label_end + 2.0 * cw;
+    let name = v.sound_file.as_deref().map_or("Default chime".to_string(), |p| p.rsplit(['\\', '/']).next().unwrap_or(p).to_string());
+    let room = action_x - l.inner - name_x;
+    text(out, glyphs, name_x, fy, &crate::ui::tail_fit(glyphs, &name, room), dim, room, 0);
+
+    toggle_row(
+        out,
+        glyphs,
+        l,
+        l.usage,
+        "Plan usage in the mode bar",
+        v.usage,
+        hot(Hit::Usage),
+        v.accent,
+        fg,
+    );
+    toggle_row(
+        out,
+        glyphs,
+        l,
+        l.type_glow,
+        "Letter fade on typing",
+        v.type_glow,
+        hot(Hit::TypeGlow),
+        v.accent,
+        fg,
+    );
+    toggle_row(
+        out,
+        glyphs,
+        l,
+        l.erase_fade,
+        "Letter fade on erase",
+        v.erase_fade,
+        hot(Hit::EraseFade),
+        v.accent,
+        fg,
+    );
+    // Slider: label and percent on the left, track on the right, a filled part and a knob.
+    let a = l.type_color;
+    if hot(Hit::TypeColor) {
+        out.push(rounded(a, radius, alpha(fg, 0.06)));
+    }
+    let t = l.color_track();
+    let ty = a[1] + ((a[3] - ch) * 0.5).round();
+    let label = format!("Typed letter color  {}%", (v.type_color * 100.0).round());
+    text(out, glyphs, a[0] + l.inner, ty, &label, fg, t[0] - a[0] - 2.0 * l.inner, 0);
+    out.push(rounded(t, t[3] * 0.5, alpha(fg, 0.18)));
+    let fill = (t[2] * v.type_color).round();
+    out.push(rounded([t[0], t[1], fill, t[3]], t[3] * 0.5, v.accent));
+    let knob = (ch * 0.42).round();
+    out.push(rounded([t[0] + fill - knob, t[1] + t[3] * 0.5 - knob, 2.0 * knob, 2.0 * knob], knob, [1.0, 1.0, 1.0, 0.95]));
     toggle_row(
         out,
         glyphs,

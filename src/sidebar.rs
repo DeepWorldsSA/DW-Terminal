@@ -15,6 +15,7 @@ pub const GAP: f32 = 6.0;
 pub const SECTION: f32 = 18.0;
 pub const RADIUS: f32 = 8.0;
 const HANDLE: f32 = 5.0;
+const LEFT_PAD: f32 = 8.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
@@ -97,6 +98,8 @@ pub struct Layout {
     height: f32,
     s: f32,
     margin: f32,
+    /// Left edge of the rows: the margin plus the window-side pad.
+    left: f32,
     inner: f32,
     button: Rect,
     settings: Rect,
@@ -119,15 +122,17 @@ impl Layout {
             0.0
         };
         let margin = (MARGIN * s).round();
+        // More room on the window side: a maximized window loses a few px past the screen edge.
+        let left = margin + (LEFT_PAD * s).round();
         let inner = (INNER * s).round();
         let gap = (GAP * s).round();
         let section = (SECTION * s).round();
         let button_h = cell_h + 2.0 * inner;
-        let button = [margin, margin, width - 2.0 * margin, button_h];
-        let settings = [margin, height - margin - button_h, width - 2.0 * margin, button_h];
+        let full_w = width - left - margin;
+        let button = [left, margin, full_w, button_h];
+        let settings = [left, height - margin - button_h, full_w, button_h];
         let label_y = margin + button_h + section;
         let item_h = cell_h + 2.0 * inner;
-        let full_w = width - 2.0 * margin;
         let list_top = label_y + cell_h + gap;
         let list_bottom = settings[1] - section;
         let mut y = list_top - scroll;
@@ -139,12 +144,12 @@ impl Layout {
                     // A group card starts one section below the previous rows.
                     y += section - gap;
                     let h = cell_h + 2.0 * (7.0 * s).round();
-                    rects.push((None, [margin, y, full_w, h], false));
+                    rects.push((None, [left, y, full_w, h], false));
                     y += h;
                     in_group = true;
                 }
                 Row::Tab(t) => {
-                    rects.push((Some(t.index), [margin, y, full_w, item_h], t.mark == Mark::ToTest));
+                    rects.push((Some(t.index), [left, y, full_w, item_h], t.mark == Mark::ToTest));
                     y += item_h + if in_group { (2.0 * s).round() } else { gap };
                 }
             }
@@ -154,6 +159,7 @@ impl Layout {
             height,
             s,
             margin,
+            left,
             inner,
             button,
             settings,
@@ -390,11 +396,11 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, theme: &Theme, l: 
     text(
         out,
         glyphs,
-        l.margin + l.inner,
+        l.left + l.inner,
         l.label_y,
         Mark::None.header(),
         alpha(fg, 0.40),
-        l.width - 2.0 * (l.margin + l.inner),
+        l.width - l.left - l.margin - 2.0 * l.inner,
         STYLE_SMALL,
     );
 
@@ -408,7 +414,7 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, theme: &Theme, l: 
             Row::Header(mark) => {
                 // Group title: small, plain, left-aligned like "Sessions".
                 let ty = r[1] + ((r[3] - ch) * 0.5).round();
-                let lx = l.margin + l.inner;
+                let lx = l.left + l.inner;
                 text(
                     out,
                     glyphs,

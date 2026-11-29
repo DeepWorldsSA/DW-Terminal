@@ -12,6 +12,16 @@ pub struct Config {
     pub sound_wait_all: bool,
     /// Installs new releases from GitHub in the background.
     pub auto_update: bool,
+    /// Plan usage chip in the mode bar, read from the Claude account.
+    pub usage: bool,
+    /// Each typed letter fades in from the accent color.
+    pub type_glow: bool,
+    /// Each erased letter fades out where it stood.
+    pub erase_fade: bool,
+    /// Strength of the typed letter color, 0 to 1 (saved in percent).
+    pub type_color: f32,
+    /// WAV played when a task finishes. None = the default chime.
+    pub done_sound: Option<PathBuf>,
     /// ClearType text (subpixel, RGB-stripe LCD only). Off by default: it fringes on OLED panels.
     pub cleartype: bool,
     /// Working folder of new sessions. None = the folder DW Terminal started in.
@@ -35,6 +45,13 @@ color_fade = true
 sound = true
 sound_wait_all = false
 auto_update = true
+usage = true
+type_glow = true
+erase_fade = true
+# type_color: strength of the typed letter color, 0 to 100.
+type_color = 100
+# done_sound: path of a WAV file. Empty = the default chime.
+done_sound =
 # Folders: favorites and recents are separated by |
 base_dir =
 favorites =
@@ -57,6 +74,11 @@ pub fn load() -> Config {
         sound: true,
         sound_wait_all: false,
         auto_update: true,
+        usage: true,
+        type_glow: true,
+        erase_fade: true,
+        type_color: 1.0,
+        done_sound: None,
         cleartype: false,
         base_dir: None,
         favorites: Vec::new(),
@@ -88,6 +110,11 @@ pub fn load() -> Config {
             "sound" => cfg.sound = value != "false",
             "sound_wait_all" => cfg.sound_wait_all = value == "true",
             "auto_update" => cfg.auto_update = value != "false",
+            "usage" => cfg.usage = value != "false",
+            "type_glow" => cfg.type_glow = value != "false",
+            "erase_fade" => cfg.erase_fade = value != "false",
+            "type_color" => cfg.type_color = value.parse::<f32>().map_or(cfg.type_color, |p| (p / 100.0).clamp(0.0, 1.0)),
+            "done_sound" if !value.is_empty() => cfg.done_sound = Some(PathBuf::from(value)),
             "cleartype" => cfg.cleartype = value != "false",
             "base_dir" if !value.is_empty() => cfg.base_dir = Some(PathBuf::from(value)),
             "favorites" => cfg.favorites = split_list(value),

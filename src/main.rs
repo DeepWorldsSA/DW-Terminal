@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod annotate;
+mod boxdraw;
 mod choices;
 mod chrome;
 mod config;
@@ -21,6 +22,7 @@ mod sidebar;
 mod theme;
 mod ui;
 mod update;
+mod usage;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -63,6 +65,12 @@ const FRAME_ANIM: Duration = Duration::from_millis(33);
 const FRAME_UI: Duration = Duration::from_millis(16);
 /// Smooth scroll speed: 1/s. Low enough that wheel notches chain into one motion.
 const SCROLL_EASE: f32 = 10.0;
+/// Typing glow duration, and the caret breath: full for CARET_HOLD s after a key, then one cycle per CARET_PERIOD s.
+/// Share of the text color mixed into the accent for links and inline code.
+const LINK_LIGHTEN: f32 = 0.4;
+const GLOW_LIFE: Duration = Duration::from_millis(600);
+const CARET_HOLD: f32 = 0.8;
+const CARET_PERIOD: f32 = 2.6;
 /// Cursor glide speed, 1/s: long moves, and one-cell moves while typing.
 const CURSOR_EASE: f32 = 28.0;
 const CURSOR_EASE_TYPING: f32 = 55.0;
@@ -138,6 +146,12 @@ fn is_generic_claude_title(title: &str) -> bool {
 fn in_region(i: &Instance, top: f32, bottom: f32) -> bool {
     let cy = i.pos[1] + i.size[1] * 0.5;
     i.size[1] > 0.0 && cy >= top && cy < bottom
+}
+
+/// Blend of a toward b: t = 0 gives a, t = 1 gives b.
+fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Rgb { r: m(a.r, b.r), g: m(a.g, b.g), b: m(a.b, b.b) }
 }
 
 fn font_px(pt: f32, scale: f32) -> f32 {
@@ -446,8 +460,7 @@ struct State {
     /// the next screens are compared to find how far the content moved, then the move is eased.
     app_wheel_at: Option<Instant>,
     app_frac: f32,
-    /// Shift in rows of the last move, and the region instances before it: they fill the band the move reveals.
-    app_shift: i32,
+    /// The screen before the moves, placed on the current screen: it fills the band a move reveals.
     app_old: Vec<Instance>,
     /// Last screen of the scrolling region (rows above the prompt): row texts and instances.
     prev_rows: Vec<String>,
@@ -469,6 +482,27 @@ struct State {
     rename: Option<(usize, String)>,
     /// The whole name is selected: the next key replaces it.
     rename_selected: bool,
+    /// Last plan usage known, shown as a chip of the mode bar.
+    usage: Option<usage::Usage>,
+    show_usage: bool,
+    /// Cells of the last typed characters, with the key time: their letter fades from the accent.
+    glows: Vec<(Instant, Point)>,
+    type_glow: bool,
+    erase_fade: bool,
+    /// Strength of the typed letter color, 0 to 1; the settings slider is being dragged.
+    type_color: f32,
+    slider_drag: bool,
+    /// Grid cell of the caret, the real cursor or the one Claude paints.
+    caret_cell: Option<Point>,
+    /// Last printable key and last erase key: the next caret moves come from them.
+    typed_at: Option<Instant>,
+    erased_at: Option<Instant>,
+    /// Erased letters, drawn where they were while they fade out.
+    ghosts: Vec<(Instant, Point, char)>,
+    /// Letters on the caret rows at the last rebuild, by (line, column).
+    caret_rows: std::collections::HashMap<(i32, usize), char>,
+    /// Last key sent to the session: the cursor stays bright while the user types.
+    last_key: Instant,
     last_tab_click: (Instant, usize),
     term_instances: Vec<Instance>,
     frame_instances: Vec<Instance>,
@@ -1004,7 +1038,8 @@ impl State {
         let (cw, ch) = (self.glyphs.cell_w, self.glyphs.cell_h);
         // While a scroll eases in, rows outside the viewport slide into view: build them too.
         // Rows below use grid indices: grid row = screen row + pad.
-        let pad = if self.scroll_frac == 0.0 { 0 } else { ((self.scroll_frac.abs() / ch).ceil() as usize + 1).min(self.rows) };
+        // Three spare rows: the next wheel step finds its rows already built.
+        let pad = if self.scroll_frac == 0.0 { 0 } else { ((self.scroll_frac.abs() / ch).ceil() as usize + 3).min(self.rows) };
         self.scroll_pad = pad;
         let n = self.rows + 2 * pad;
         let (ox, oy) = self.origin();
@@ -1171,6 +1206,17 @@ impl State {
         let mut row_hidden = vec![false; n];
         let mut moved: Option<usize> = None;
         let notice = input.and_then(|(top, _)| annotate::notice(&grid, top));
+        // Claude's usage notice goes; its numbers feed a chip of the mode bar.
+        let notice = notice.filter(|n| {
+            let text: String = grid[n.row][n.start..].iter().map(|c| if c.c == '\0' { ' ' } else { c.c }).collect();
+            let mut u = self.usage.clone().unwrap_or_default();
+            if !u.merge_notice(&text) {
+                return true;
+            }
+            self.usage = Some(u);
+            row_hidden[n.row] = true;
+            false
+        });
         if let Some((top, bottom)) = input {
             let mode = bottom + 1;
             let alone = grid
@@ -1202,7 +1248,7 @@ impl State {
             }
             if !bar.is_empty() {
                 // The bar sits right above the card, level with the notice.
-                let y = oy + top as f32 * ch - (0.1 * ch).round();
+                let y = oy + top as f32 * ch - (0.3 * ch).round();
                 if let Some(n) = &notice {
                     row_dy[n.row] = y - (oy + n.row as f32 * ch);
                 }
@@ -1211,17 +1257,32 @@ impl State {
                 let pad = (7.0 * s).round();
                 // Mode and agents: chips right-aligned, left of the notice; the mode in its own color.
                 let mut right = match &notice {
-                    Some(n) => ox + n.start as f32 * cw + shift[n.row].0 - (6.0 * s).round(),
+                    Some(n) => ox + n.start as f32 * cw + shift[n.row].0 - (14.0 * s).round(),
                     None => ox + self.cols as f32 * cw,
                 };
-                for p in bar.iter().rev().filter(|p| p.kind != annotate::PartKind::Hint) {
-                    let is_mode = p.kind == annotate::PartKind::Mode;
-                    let style = if is_mode { STYLE_BOLD } else { 0 };
-                    let w = ui::styled_width(&self.glyphs, &p.text, style);
-                    let color = if is_mode { resolve(theme, colors, p.fg, Flags::empty()) } else { theme.colors[theme::FOREGROUND] };
+                // (text, color, background alpha, text alpha, style), left to right; the usage chip follows the mode.
+                let mut chips: Vec<(String, Rgb, f32, f32, u8)> = Vec::new();
+                for p in bar.iter().filter(|p| p.kind != annotate::PartKind::Hint) {
+                    if p.kind == annotate::PartKind::Mode {
+                        chips.push((p.text.clone(), resolve(theme, colors, p.fg, Flags::empty()), 0.18, 1.0, STYLE_BOLD));
+                        let usage = self.usage.as_ref().filter(|_| self.show_usage);
+                        if let Some((u, label)) = usage.and_then(|u| u.label().map(|l| (u, l))) {
+                            let color = match u.peak() {
+                                90.. => theme.colors[NamedColor::Red as usize],
+                                75.. => theme.colors[NamedColor::Yellow as usize],
+                                _ => theme.colors[theme::FOREGROUND],
+                            };
+                            chips.push((label, color, 0.12, 0.95, 0));
+                        }
+                    } else {
+                        chips.push((p.text.clone(), theme.colors[theme::FOREGROUND], 0.08, 0.85, 0));
+                    }
+                }
+                for (text, color, bg_a, fg_a, style) in chips.iter().rev() {
+                    let w = ui::styled_width(&self.glyphs, text, *style);
                     let chip = [right - w - 2.0 * pad, chip_y, w + 2.0 * pad, chip_h];
-                    self.term_instances.push(ui::rounded(chip, (chip_h * 0.5).round(), to_linear4(color, if is_mode { 0.18 } else { 0.08 })));
-                    ui::text(&mut overlay, &mut self.glyphs, chip[0] + pad, y, &p.text, to_linear4(color, if is_mode { 1.0 } else { 0.85 }), w + cw, style);
+                    self.term_instances.push(ui::rounded(chip, (chip_h * 0.5).round(), to_linear4(*color, *bg_a)));
+                    ui::text(&mut overlay, &mut self.glyphs, chip[0] + pad, y, text, to_linear4(*color, *fg_a), w + cw, *style);
                     right = chip[0] - (4.0 * s).round();
                 }
                 // Key hints: quiet text from the left.
@@ -1296,11 +1357,17 @@ impl State {
             for (k, it) in menu.items.iter().enumerate() {
                 menu_at[it.row..=it.last].fill(Some((m, k)));
             }
+            // The labels move right: room between the badges and the text.
+            if let Some(from) = menu.items.iter().filter(|it| it.num.is_some()).map(|it| it.label).min() {
+                shift[menu.first..=menu.last].fill(((0.8 * cw).round(), from));
+            }
             let cell_x = |r: usize, c: usize| ox + c as f32 * cw + if c >= shift[r].1 { shift[r].0 } else { 0.0 };
             let row_y = |r: usize| oy + r as f32 * ch + row_dy[r];
             let pad = (ch * 0.3).round();
             let x0 = (cell_x(menu.first, menu.marker) - (0.5 * cw).round()).max(card_x);
-            let card = [x0, row_y(menu.first) - pad, frame_right - x0, (menu.last - menu.first + 1) as f32 * ch + 2.0 * pad];
+            // A framed preview right of the options stays outside the card.
+            let x1 = menu.right.map_or(frame_right, |c| cell_x(menu.first, c) - cw);
+            let card = [x0, row_y(menu.first) - pad, x1 - x0, (menu.last - menu.first + 1) as f32 * ch + 2.0 * pad];
             self.term_instances.push(ui::rounded(card, (8.0 * s).round(), ui::alpha(fg_default, 0.04)));
             let sel = &menu.items[menu.selected];
             let inset = (4.0 * s).round();
@@ -1309,15 +1376,18 @@ impl State {
             for (k, it) in menu.items.iter().enumerate() {
                 let on = k == menu.selected;
                 let y = row_y(it.row);
-                let digits: String = (it.num.0..it.num.1).map(|c| grid[it.row][c].c).collect();
-                let d = (ch * 0.78).round();
-                let (xa, xb) = (cell_x(it.row, it.num.0), cell_x(it.row, it.num.1 + 1));
-                let w = (ui::styled_width(&self.glyphs, &digits, STYLE_BOLD) + (0.7 * cw).round()).max(d);
-                let badge = [((xa + xb - w) * 0.5).round(), y + ((ch - d) * 0.5).round(), w, d];
-                let badge_bg = if on { to_linear4(accent, 0.9) } else { ui::alpha(fg_default, 0.1) };
-                self.term_instances.push(ui::rounded(badge, (d * 0.5).round(), badge_bg));
-                let digit_fg = if on { to_linear4(default_bg, 1.0) } else { ui::alpha(fg_default, 0.7) };
-                ui::text_centered(&mut overlay, &mut self.glyphs, badge, y, &digits, digit_fg, STYLE_BOLD);
+                if let Some((a, b)) = it.num {
+                    // "1." shows its digits; a glyph entry ("▸") shows the glyph.
+                    let digits: String = (a..b.max(a + 1)).map(|c| grid[it.row][c].c).collect();
+                    let d = (ch * 0.9).round();
+                    let (xa, xb) = (cell_x(it.row, a), cell_x(it.row, b + 1));
+                    let w = (ui::styled_width(&self.glyphs, &digits, STYLE_BOLD) + (0.9 * cw).round()).max(d);
+                    let badge = [((xa + xb - w) * 0.5).round(), y + ((ch - d) * 0.5).round(), w, d];
+                    let badge_bg = if on { to_linear4(accent, 0.9) } else { ui::alpha(fg_default, 0.14) };
+                    self.term_instances.push(ui::rounded(badge, (d * 0.5).round(), badge_bg));
+                    let digit_fg = if on { to_linear4(default_bg, 1.0) } else { ui::alpha(fg_default, 0.92) };
+                    ui::text_centered(&mut overlay, &mut self.glyphs, badge, y, &digits, digit_fg, STYLE_BOLD);
+                }
                 if let Some((c, cells, checked)) = it.check {
                     let b = (ch * 0.62).round();
                     let (xa, xb) = (cell_x(it.row, c), cell_x(it.row, c + cells));
@@ -1329,6 +1399,26 @@ impl State {
                         self.term_instances.push(ui::rounded(bx, (3.0 * s).round(), ui::alpha(fg_default, if on { 0.24 } else { 0.14 })));
                     }
                 }
+            }
+        }
+        // Question tabs above a menu ("☐ Police"): pills with drawn boxes, the question on view in the accent.
+        let headers = choices::header_chips(&grid, &menus);
+        for h in &headers {
+            let cell_x = |c: usize| ox + c as f32 * cw + if c >= shift[h.row].1 { shift[h.row].0 } else { 0.0 };
+            let y = oy + h.row as f32 * ch + row_dy[h.row];
+            let pill_h = (ch - 2.0 * s).round();
+            let (xa, xb) = (cell_x(h.glyph) - (0.6 * cw).round(), cell_x(h.end + 1) + (0.6 * cw).round());
+            let pill = [xa, y + ((ch - pill_h) * 0.5).round(), xb - xa, pill_h];
+            let fill = if h.active { to_linear4(accent, 0.18) } else { ui::alpha(fg_default, 0.06) };
+            self.term_instances.push(ui::rounded(pill, (pill_h * 0.5).round(), fill));
+            let b = (ch * 0.56).round();
+            let bx = [(cell_x(h.glyph) + (cw - b) * 0.5).round(), y + ((ch - b) * 0.5).round(), b, b];
+            if h.checked {
+                self.term_instances.push(ui::rounded(bx, (3.0 * s).round(), to_linear4(accent, 1.0)));
+                ui::glyph_centered(&mut overlay, &mut self.glyphs, bx, '✓', to_linear4(default_bg, 1.0), STYLE_BOLD);
+            } else {
+                let a = if h.active { 0.35 } else { 0.2 };
+                self.term_instances.push(ui::rounded(bx, (3.0 * s).round(), ui::alpha(fg_default, a)));
             }
         }
         // Queued messages: a faint card with a dim bar; the status row becomes a "Queued" chip and quiet hints.
@@ -1386,7 +1476,54 @@ impl State {
             }
         };
         let bullets = annotate::bullets(&grid, &in_code);
+        let link_fg = mix(accent, theme.colors[theme::FOREGROUND], LINK_LIGHTEN);
         let in_link = |row: usize, col: usize| links.iter().position(|l| l.row == row && col >= l.start && col < l.end);
+        // Claude hides the terminal cursor and paints its own: one lone inverse cell in the lower part.
+        // That cell is drawn plain, and the breathing caret goes there.
+        let hw_cursor = cursor.shape != CursorShape::Hidden && cursor_row >= 0 && content.mode.contains(TermMode::SHOW_CURSOR);
+        let inverse_cells: std::collections::HashSet<(usize, usize)> =
+            visible.iter().filter(|w| w.flags.contains(Flags::INVERSE)).map(|w| (w.row, w.col)).collect();
+        let inverse = |row: usize, col: usize| inverse_cells.contains(&(row, col));
+        let fake = if hw_cursor {
+            None
+        } else {
+            visible
+                .iter()
+                .rev()
+                .filter(|v| v.flags.contains(Flags::INVERSE) && v.row >= n / 3)
+                .find(|v| !inverse(v.row, v.col + 1) && v.col.checked_sub(1).is_none_or(|c| !inverse(v.row, c)))
+                .map(|v| (v.row, v.col, v.point))
+        };
+        // Typing feedback: the cells the caret crossed since the last rebuild get the letter fade;
+        // after an erase key, the letters that left those cells fade out as ghosts.
+        let caret_now = fake.map(|f| f.2).or(hw_cursor.then_some(cursor.point));
+        let cols = self.cols.max(1) as i64;
+        let linear = |p: Point| p.line.0 as i64 * cols + p.column.0 as i64;
+        let recent = |t: Option<Instant>| t.is_some_and(|t| t.elapsed() < Duration::from_millis(400));
+        if let (Some(old), Some(new)) = (self.caret_cell, caret_now) {
+            let (a, b) = (linear(old), linear(new));
+            let point = |i: i64| Point::new(Line(i.div_euclid(cols) as i32), Column(i.rem_euclid(cols) as usize));
+            let now = Instant::now();
+            if b > a && b - a <= 40 && recent(self.typed_at) {
+                self.glows.extend((a..b).map(|i| (now, point(i))));
+            } else if b < a && a - b <= 40 && recent(self.erased_at) {
+                for i in b..a {
+                    let p = point(i);
+                    if let Some(&c) = self.caret_rows.get(&(p.line.0, p.column.0)).filter(|c| !c.is_whitespace()) {
+                        self.ghosts.push((now, p, c));
+                    }
+                }
+            }
+            let excess = self.glows.len().saturating_sub(48);
+            self.glows.drain(..excess);
+        }
+        self.caret_rows = caret_now.map_or_else(Default::default, |c| {
+            visible
+                .iter()
+                .filter(|v| (v.point.line.0 - c.line.0).abs() <= 2)
+                .map(|v| ((v.point.line.0, v.point.column.0), v.c))
+                .collect()
+        });
 
         for v in &visible {
             let (row, col, flags) = (v.row, v.col, v.flags);
@@ -1409,8 +1546,9 @@ impl State {
             // The chip drawn below replaces the raw URL text; its cell backgrounds stay.
             let hide = hidden.iter().any(|&(r, a, b)| r == row && col >= a && col < b);
             let link = in_link(row, col);
-            if link.is_some_and(|i| !links[i].copy) {
-                fg = accent;
+            // Links and inline code take a lighter session color: related to the bullets and numbers, but distinct.
+            if link.is_some() {
+                fg = link_fg;
             }
             let mut bg = resolve(theme, colors, v.bg, flags);
             let mut bg_default = matches!(v.bg, Color::Named(NamedColor::Background)) || user_bg[row] == Some(v.bg);
@@ -1460,16 +1598,20 @@ impl State {
                     fg = if a.busy { accent } else { text_fg };
                     fg_a = if a.busy { 0.9 } else { 0.4 };
                 }
-            } else if let Some((m, k)) = menu_at[row] {
+            } else if let Some((m, k)) = menu_at[row].filter(|&(m, _)| menus[m].right.is_none_or(|r| col < r)) {
                 // Marker, number and checkbox text give way to the shapes drawn above.
                 let (menu, it) = (&menus[m], &menus[m].items[k]);
                 let on = k == menu.selected;
                 let head = row == it.row;
-                let num = head && col >= it.num.0 && col <= it.num.1;
+                let num = head && it.num.is_some_and(|(a, b)| col >= a && col <= b);
                 let check = head && it.check.is_some_and(|(a, w, _)| col >= a && col < a + w);
                 fg = text_fg;
                 if (head && col == menu.marker) || num || check {
                     c = ' ';
+                } else if c == '✔' {
+                    fg = accent;
+                } else if head && it.desc.is_some_and(|d| col >= d) {
+                    fg_a = if on { 0.8 } else { 0.5 };
                 } else if head && col >= it.label {
                     if on {
                         fg = accent;
@@ -1483,9 +1625,28 @@ impl State {
                 fg = if c == '❯' { accent } else { text_fg };
                 fg_a = 0.55;
             }
-            if flags.contains(Flags::INVERSE) {
+            if headers.iter().any(|h| h.row == row) {
+                // The pill replaces Claude's flat tab background.
+                bg_default = true;
+                if let Some(h) = headers.iter().find(|h| h.row == row && col >= h.glyph && col <= h.end) {
+                    if col == h.glyph {
+                        c = ' ';
+                    } else {
+                        fg = if h.active { accent } else { text_fg };
+                        fg_a = if h.active { 1.0 } else { 0.65 };
+                        bold = h.active;
+                    }
+                }
+            }
+            if flags.contains(Flags::INVERSE) && fake.is_none_or(|f| (f.0, f.1) != (row, col)) {
                 std::mem::swap(&mut fg, &mut bg);
                 bg_default = false;
+            }
+            let fade = self.glow_at(v.point);
+            if fade > 0.0 {
+                // Full accent for the first third of the fade, then an ease back to the text color.
+                fg = mix(fg, accent, (fade / 0.65).min(1.0).powf(1.5) * self.type_color);
+                bold |= fade > 0.65 && self.type_color > 0.0;
             }
             let width = if flags.contains(Flags::WIDE_CHAR) { 2.0 * cw } else { cw };
             // Default background stays transparent so the animated backdrop shows through.
@@ -1503,7 +1664,9 @@ impl State {
             if block_cursor && row as i32 == crow && col == cursor_col {
                 fg = default_bg;
             }
-            if let Some(q) = annotate::block_quadrants(c) {
+            if let Some(a) = boxdraw::arms(c).filter(|_| !flags.contains(Flags::HIDDEN)) {
+                boxdraw::draw(&mut overlay, a, [x, y, width, ch], s.max(1.0).round(), to_linear4(fg, fg_a));
+            } else if let Some(q) = annotate::block_quadrants(c) {
                 let (hw, hh) = ((width * 0.5).round(), (ch * 0.5).round());
                 for (bit, qx, qy, qw, qh) in [
                     (1, 0.0, 0.0, hw, hh),
@@ -1538,14 +1701,13 @@ impl State {
             }
         }
 
-        // Inline code: a faint chip, brighter under the mouse; a click copies it.
-        for l in links.iter().filter(|l| l.copy) {
+        // Inline code has no background; a faint chip under the mouse shows that a click copies it.
+        for l in links.iter().filter(|l| l.copy && Some(&l.url) == hover_url.as_ref()) {
             let (dx, from) = shift[l.row];
             let x = ox + l.start as f32 * cw + if l.start >= from { dx } else { 0.0 };
-            let hot = Some(&l.url) == hover_url.as_ref();
             let pad = (3.0 * s).round();
             let chip = [x - pad, oy + l.row as f32 * ch + (1.0 * s).round(), (l.end - l.start) as f32 * cw + 2.0 * pad, ch - (2.0 * s).round()];
-            self.term_instances.push(ui::rounded(chip, (4.0 * s).round(), ui::alpha(fg_default, if hot { 0.12 } else { 0.05 })));
+            self.term_instances.push(ui::rounded(chip, (4.0 * s).round(), ui::alpha(fg_default, 0.1)));
         }
         // Artifact links: a chip in place of the URL.
         for l in links.iter().filter(|l| l.artifact) {
@@ -1583,16 +1745,41 @@ impl State {
             .collect();
         self.row_shift = shift[pad..pad + self.rows].to_vec();
 
-        self.cursor_visible = cursor.shape != CursorShape::Hidden && cursor_row >= 0 && content.mode.contains(TermMode::SHOW_CURSOR);
-        let (sdx, sfrom) = usize::try_from(cursor_row).ok().and_then(|r| self.row_shift.get(r).copied()).unwrap_or((0.0, 0));
-        let cx = ox + cursor_col as f32 * cw + if cursor_col >= sfrom { sdx } else { 0.0 };
-        let cy = oy + crow as f32 * ch + if crow >= 0 { prompt_dy(crow as usize) } else { 0.0 };
+        // Erased letters fade out in the accent where they stood, while their cell stays empty.
+        for &(at, p, c) in &self.ghosts {
+            let k = 1.0 - at.elapsed().as_secs_f32() / GLOW_LIFE.as_secs_f32();
+            let g = p.line.0 + offset + pad as i32;
+            let empty = self.caret_rows.get(&(p.line.0, p.column.0)).is_none_or(|c| c.is_whitespace() || *c == '\0');
+            if k <= 0.0 || g < 0 || g as usize >= n || !empty {
+                continue;
+            }
+            let g = g as usize;
+            let col = p.column.0;
+            let x = ox + col as f32 * cw + if col >= shift[g].1 { shift[g].0 } else { 0.0 };
+            let y = oy + g as f32 * ch + prompt_dy(g) + row_dy[g];
+            let color = mix(theme.colors[theme::FOREGROUND], accent, self.type_color);
+            ui::text(&mut overlay, &mut self.glyphs, x, y, &c.to_string(), to_linear4(color, k * k), 2.0 * cw, STYLE_BOLD);
+        }
         let thin = (ch / 9.0).max(2.0).round();
-        self.cursor_target = match cursor.shape {
-            CursorShape::Beam => [cx, cy, thin, ch],
-            CursorShape::Underline => [cx, cy + ch - thin, cw, thin],
-            _ => [cx, cy, cw, ch],
-        };
+        if let Some((r, c, point)) = fake {
+            // Claude's own caret becomes a breathing bar on its cell.
+            self.cursor_visible = true;
+            self.caret_cell = Some(point);
+            let x = ox + c as f32 * cw + if c >= shift[r].1 { shift[r].0 } else { 0.0 };
+            let y = oy + r as f32 * ch + prompt_dy(r) + row_dy[r];
+            self.cursor_target = [x, y, thin, ch];
+        } else {
+            self.cursor_visible = hw_cursor;
+            self.caret_cell = hw_cursor.then_some(cursor.point);
+            let (sdx, sfrom) = usize::try_from(cursor_row).ok().and_then(|r| self.row_shift.get(r).copied()).unwrap_or((0.0, 0));
+            let cx = ox + cursor_col as f32 * cw + if cursor_col >= sfrom { sdx } else { 0.0 };
+            let cy = oy + crow as f32 * ch + if crow >= 0 { prompt_dy(crow as usize) } else { 0.0 };
+            self.cursor_target = match cursor.shape {
+                CursorShape::Beam => [cx, cy, thin, ch],
+                CursorShape::Underline => [cx, cy + ch - thin, cw, thin],
+                _ => [cx, cy, cw, ch],
+            };
+        }
         // Placeholder slot; animate() writes the smoothed cursor quad here.
         self.cursor_index = self.term_instances.len();
         self.term_instances.push(rect(0.0, 0.0, 0.0, 0.0, [0.0; 4]));
@@ -1612,8 +1799,17 @@ impl State {
             if let Some(shift) = annotate::vertical_shift(&self.prev_rows, &texts) {
                 let limit = region_rows as f32 * ch;
                 self.app_frac = (self.app_frac - shift as f32 * ch).clamp(-limit, limit);
-                self.app_shift = shift;
-                self.app_old = std::mem::take(&mut self.prev_instances);
+                // Everything on screen before the move, the bands of earlier moves included, rebased on
+                // the new screen: fast wheel moves never leave an empty band at the edges.
+                let (rt, rb) = self.region_px;
+                let mut old = std::mem::take(&mut self.prev_instances);
+                old.extend(self.app_old.iter().filter(|i| !in_region(i, rt, rb)));
+                let dy = shift as f32 * ch;
+                old.retain_mut(|i| {
+                    i.pos[1] += dy;
+                    i.pos[1] + i.size[1] > rt - limit && i.pos[1] < rb + limit
+                });
+                self.app_old = old;
             }
         }
         self.prev_rows = texts;
@@ -1690,7 +1886,7 @@ impl State {
                 pos: [c[0], c[1]],
                 size: [c[2], c[3]],
                 uv: [c[2] * 0.5, c[3] * 0.5, 2.0 * self.scale(), 0.0],
-                color: [color[0], color[1], color[2], 0.92],
+                color: [color[0], color[1], color[2], self.caret_alpha()],
                 kind: KIND_CURSOR,
                 _pad: [0; 3],
             }
@@ -1700,8 +1896,36 @@ impl State {
         if let Some(slot) = self.term_instances.get_mut(self.cursor_index) {
             *slot = inst;
         }
-        moving
+        let had_glows = !self.glows.is_empty() || !self.ghosts.is_empty();
+        self.glows.retain(|g| g.0.elapsed() < GLOW_LIFE);
+        self.ghosts.retain(|g| g.0.elapsed() < GLOW_LIFE);
+        // The letter colors are built in rebuild(): one rebuild per frame while a fade runs, and one after.
+        if had_glows {
+            self.dirty = true;
+        }
+        moving || had_glows
     }
+
+    /// Fade of a typed letter: 1 just after the key, 0 at the end.
+    fn glow_at(&self, p: Point) -> f32 {
+        self.glows
+            .iter()
+            .filter(|g| g.1 == p)
+            .map(|g| 1.0 - g.0.elapsed().as_secs_f32() / GLOW_LIFE.as_secs_f32())
+            .fold(0.0, f32::max)
+            .max(0.0)
+    }
+
+    /// The caret breathes: full while the user types, then a slow fade in and out.
+    fn caret_alpha(&self) -> f32 {
+        let idle = self.last_key.elapsed().as_secs_f32() - CARET_HOLD;
+        if idle <= 0.0 {
+            return 0.92;
+        }
+        let breath = 0.5 + 0.5 * (std::f32::consts::TAU * idle / CARET_PERIOD).cos();
+        0.3 + 0.62 * breath
+    }
+
 
     /// Updates per-tab status; returns true if a session just finished.
     /// (a task just finished, a task still runs).
@@ -1834,7 +2058,7 @@ impl App {
             st.window
                 .request_user_attention(Some(winit::window::UserAttentionType::Informational));
             if self.config.sound && !(self.config.sound_wait_all && running) {
-                sound::play_done();
+                sound::play_done(self.config.done_sound.as_deref());
             }
         }
 
@@ -1896,31 +2120,33 @@ impl App {
             }
             let end = st.frame_instances.len();
             st.renderer.add_clip(start as u32, end as u32, [x0, rt, w - x0, rb - rt]);
-            let (gy, gh) = if st.app_shift > 0 { (rb + dy, -dy) } else { (rt, dy) };
+            let (gy, gh) = if dy < 0.0 { (rb + dy, -dy) } else { (rt, dy) };
             if gh > 0.0 {
-                let old_dy = (st.app_frac + st.app_shift as f32 * st.glyphs.cell_h).round();
                 let start = st.frame_instances.len();
                 for i in &st.app_old {
                     let mut i = *i;
-                    i.pos[1] += old_dy;
+                    i.pos[1] += dy;
                     st.frame_instances.push(i);
                 }
                 let end = st.frame_instances.len();
                 st.renderer.add_clip(start as u32, end as u32, [x0, gy, w - x0, gh]);
             }
             st.frame_instances.extend(st.term_instances.iter().filter(|i| !in_region(i, rt, rb)));
-        } else if st.scroll_frac == 0.0 && st.scroll_pad == 0 {
-            st.frame_instances.extend_from_slice(&st.term_instances);
         } else {
-            // Whole pixels keep the text crisp; rows pushed under the title strip are not drawn.
+            // Whole pixels keep the text crisp. The same scissor at rest and in motion cuts the rows at the
+            // title strip: they slide under it line by line, and the top block never jumps when a scroll starts.
             let dy = st.scroll_frac.round();
             let top = (chrome::TITLE_H * st.scale()).round();
-            let moved = st.term_instances.iter().filter_map(|i| {
+            let (w, h) = st.renderer.size();
+            let x0 = st.sidebar_px();
+            let start = st.frame_instances.len();
+            st.frame_instances.extend(st.term_instances.iter().map(|i| {
                 let mut i = *i;
                 i.pos[1] += dy;
-                (i.pos[1] >= top || i.size[1] > 3.0 * st.glyphs.cell_h).then_some(i)
-            });
-            st.frame_instances.extend(moved);
+                i
+            }));
+            let end = st.frame_instances.len();
+            st.renderer.add_clip(start as u32, end as u32, [x0, top, w - x0, h - top]);
         }
         let chrome = st.chrome();
         let title = st.tabs[st.active].display_name().to_string();
@@ -1964,6 +2190,11 @@ impl App {
                 sound: self.config.sound,
                 sound_wait_all: self.config.sound_wait_all,
                 auto_update: self.config.auto_update,
+                usage: self.config.usage,
+                type_glow: self.config.type_glow,
+                erase_fade: self.config.erase_fade,
+                type_color: st.type_color,
+                sound_file: self.config.done_sound.as_ref().map(|p| p.to_string_lossy().to_string()),
                 folder: self
                     .config
                     .base_dir
@@ -2123,6 +2354,8 @@ impl ApplicationHandler<UserEvent> for App {
             self.update_started = true;
             update::spawn(self.event_proxy.clone());
         }
+        usage::ENABLED.store(self.config.usage, std::sync::atomic::Ordering::Relaxed);
+        usage::spawn(self.event_proxy.clone());
         self.state = Some(State {
             proxy: self.event_proxy.clone(),
             window,
@@ -2155,7 +2388,6 @@ impl ApplicationHandler<UserEvent> for App {
             wheel_acc: 0.0,
             app_wheel_at: None,
             app_frac: 0.0,
-            app_shift: 0,
             app_old: Vec::new(),
             prev_rows: Vec::new(),
             prev_instances: Vec::new(),
@@ -2172,6 +2404,19 @@ impl ApplicationHandler<UserEvent> for App {
             link_hover: None,
             rename: None,
             rename_selected: false,
+            usage: None,
+            show_usage: self.config.usage,
+            glows: Vec::new(),
+            type_glow: self.config.type_glow,
+            erase_fade: self.config.erase_fade,
+            type_color: self.config.type_color,
+            slider_drag: false,
+            caret_cell: None,
+            typed_at: None,
+            erased_at: None,
+            ghosts: Vec::new(),
+            caret_rows: std::collections::HashMap::new(),
+            last_key: Instant::now(),
             last_tab_click: (Instant::now() - Duration::from_secs(1), usize::MAX),
             term_instances: Vec::with_capacity(16 * 1024),
             frame_instances: Vec::with_capacity(16 * 1024),
@@ -2205,6 +2450,10 @@ impl ApplicationHandler<UserEvent> for App {
                 log_line(&format!("update {} installed={}", found.version, found.installed));
                 st.update = Some(found);
                 return st.window.request_redraw();
+            }
+            UserEvent::Usage(u) => {
+                st.usage = Some(u);
+                return st.mark_dirty();
             }
         };
         let Some(index) = st.tabs.iter().position(|t| t.id == id) else {
@@ -2397,6 +2646,10 @@ impl ApplicationHandler<UserEvent> for App {
                         if c.eq_ignore_ascii_case("v") && st.paste() {
                             return;
                         }
+                        // Without a selection, Ctrl+C would clear Claude's prompt and its pasted images; Esc interrupts.
+                        if c.eq_ignore_ascii_case("c") && persist::is_claude(&st.tabs[st.active].launch.program) {
+                            return;
+                        }
                     }
                 }
                 // Terminal shortcuts take priority over the child app.
@@ -2471,6 +2724,15 @@ impl ApplicationHandler<UserEvent> for App {
                     term.selection = None;
                     drop(term);
                     st.session().write(bytes);
+                    st.last_key = Instant::now();
+                    let printable = event.text.as_ref().is_some_and(|t| t.chars().any(|c| !c.is_control()));
+                    // The letters fade where the caret moves next: rebuild() compares the caret before and after the echo.
+                    if st.type_glow && printable && !m.control_key() && !m.alt_key() {
+                        st.typed_at = Some(Instant::now());
+                    }
+                    if st.erase_fade && matches!(event.logical_key, Key::Named(NamedKey::Backspace | NamedKey::Delete)) {
+                        st.erased_at = Some(Instant::now());
+                    }
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -2556,6 +2818,10 @@ impl ApplicationHandler<UserEvent> for App {
                         CursorIcon::Default
                     });
                     return;
+                }
+                if st.settings_open && st.slider_drag {
+                    st.type_color = st.settings_layout(self.themes.len()).type_color_at(position.x as f32);
+                    return st.window.request_redraw();
                 }
                 if st.settings_open {
                     let hit = st.settings_layout(self.themes.len()).hit(position.x as f32, position.y as f32);
@@ -2780,6 +3046,12 @@ impl ApplicationHandler<UserEvent> for App {
                     return st.window.request_redraw();
                 }
                 if st.settings_open {
+                    // The slider value is saved once, when the drag ends.
+                    if !pressed && button == MouseButton::Left && std::mem::take(&mut st.slider_drag) {
+                        self.config.type_color = st.type_color;
+                        config::save("type_color", &format!("{}", (st.type_color * 100.0).round()));
+                        return;
+                    }
                     if !(pressed && button == MouseButton::Left) {
                         return;
                     }
@@ -2843,6 +3115,53 @@ impl ApplicationHandler<UserEvent> for App {
                             let on = st.renderer.subpixel && self.config.cleartype;
                             st.glyphs.set_cleartype(on);
                             st.mark_dirty();
+                        }
+                        settings::Hit::TypeColor => {
+                            st.slider_drag = true;
+                            st.type_color = st.settings_layout(self.themes.len()).type_color_at(st.mouse_px.x as f32);
+                            st.window.request_redraw();
+                        }
+                        settings::Hit::EraseFade => {
+                            self.config.erase_fade = !self.config.erase_fade;
+                            config::save("erase_fade", if self.config.erase_fade { "true" } else { "false" });
+                            st.erase_fade = self.config.erase_fade;
+                            st.ghosts.clear();
+                            st.window.request_redraw();
+                        }
+                        settings::Hit::TypeGlow => {
+                            self.config.type_glow = !self.config.type_glow;
+                            config::save("type_glow", if self.config.type_glow { "true" } else { "false" });
+                            st.type_glow = self.config.type_glow;
+                            st.glows.clear();
+                            st.window.request_redraw();
+                        }
+                        settings::Hit::Usage => {
+                            self.config.usage = !self.config.usage;
+                            config::save("usage", if self.config.usage { "true" } else { "false" });
+                            usage::ENABLED.store(self.config.usage, std::sync::atomic::Ordering::Relaxed);
+                            st.show_usage = self.config.usage;
+                            st.mark_dirty();
+                        }
+                        settings::Hit::SoundReset if self.config.done_sound.is_some() => {
+                            self.config.done_sound = None;
+                            config::save("done_sound", "");
+                            sound::play_done(None);
+                            st.window.request_redraw();
+                        }
+                        // Without a chosen file, the reset slot is part of the picker row.
+                        settings::Hit::SoundFile | settings::Hit::SoundReset => {
+                            let start = self.config.done_sound.as_deref().and_then(|p| p.parent());
+                            let mut dialog = rfd::FileDialog::new().set_parent(&st.window).add_filter("WAV sound", &["wav"]);
+                            if let Some(dir) = start {
+                                dialog = dialog.set_directory(dir);
+                            }
+                            if let Some(file) = dialog.pick_file() {
+                                config::save("done_sound", &file.to_string_lossy());
+                                self.config.done_sound = Some(file);
+                                // A preview, so the choice is heard at once.
+                                sound::play_done(self.config.done_sound.as_deref());
+                            }
+                            st.window.request_redraw();
                         }
                         settings::Hit::Folder => {
                             if let Some(dir) = pick_folder(&st.window, self.config.base_dir.as_deref()) {
@@ -2941,10 +3260,11 @@ impl ApplicationHandler<UserEvent> for App {
         };
         let next_pause = st.run_pauses();
         // 60 fps for UI effects, 30 fps for the backdrop alone, otherwise sleep.
-        let ui = st.tabs.iter().any(|t| t.working() || t.done || t.bell) || st.rename.is_some() || st.accent_fading();
+        let ui = st.tabs.iter().any(|t| t.working() || t.done || t.bell) || st.rename.is_some() || st.accent_fading() || !st.glows.is_empty();
         let frame = if ui {
             Some(FRAME_UI)
-        } else if st.focused && st.animate_bg {
+        } else if st.focused && (st.animate_bg || st.cursor_visible) {
+            // The caret breath is slow: the backdrop frame rate is enough.
             Some(FRAME_ANIM)
         } else {
             None

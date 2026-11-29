@@ -14,6 +14,8 @@ pub enum UserEvent {
     Term(u64, Event),
     /// A new version was found by the update thread.
     Update(crate::update::Found),
+    /// Plan usage from the usage poll thread.
+    Usage(crate::usage::Usage),
 }
 
 /// Tags every terminal event with the id of the session that produced it.
