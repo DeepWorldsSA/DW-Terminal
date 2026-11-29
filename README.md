@@ -47,6 +47,14 @@ works, which one waits for you, and what is left to test.
 - URLs and file paths (`C:\...\report.html`, `src/main.rs:120`) open on click, even when they wrap.
 - Inline code (`BL.Test.Sum`) is selected and copied in one click.
 - Artifact links show as chips.
+- Tables as soft cards with a header and striped rows; box drawings as clean vector lines.
+- Selection menus as cards: number badges, the selected option on a pill, drawn checkboxes.
+
+### Built-in viewer
+- A click on an artifact chip or a local `.html` path opens it in a panel right of the terminal.
+- The header has back, reload, open in the browser and close; drag the left edge to resize.
+- `Ctrl+Shift+A` shows or hides the panel. Sign in to claude.ai once in the panel: the sign-in stays.
+- Turn it off in **Settings → Open artifacts in the built-in viewer** to use the browser.
 
 ### Comfort
 - `Ctrl+C`, `Ctrl+V`, `Ctrl+X`. Paste images and files.
@@ -85,7 +93,8 @@ version is available. Turn it off in **Settings → Automatic updates**.
 | Keys | Action |
 | --- | --- |
 | `Ctrl+T` | New session |
-| `Ctrl+C` | Copy the selection (sends Ctrl+C to the app when nothing is selected) |
+| `Ctrl+C` | Copy the selection (does nothing in a Claude session when nothing is selected) |
+| `Ctrl+Shift+A` | Show or hide the built-in viewer |
 | `Ctrl+V` | Paste text, images or files |
 | `Ctrl+X` | Copy the selection, like `Ctrl+C` |
 | Select with the mouse | Copies the selection |

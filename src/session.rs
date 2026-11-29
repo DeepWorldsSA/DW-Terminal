@@ -16,6 +16,8 @@ pub enum UserEvent {
     Update(crate::update::Found),
     /// Plan usage from the usage poll thread.
     Usage(crate::usage::Usage),
+    /// Title and load state of the built-in viewer.
+    Viewer(crate::viewer::ViewerEvent),
 }
 
 /// Tags every terminal event with the id of the session that produced it.

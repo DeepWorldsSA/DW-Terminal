@@ -19,10 +19,12 @@ mod session;
 mod settings;
 mod sound;
 mod sidebar;
+mod tables;
 mod theme;
 mod ui;
 mod update;
 mod usage;
+mod viewer;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -438,6 +440,10 @@ struct State {
     sidebar_visible: bool,
     sidebar_width: f32,
     resizing: bool,
+    /// Built-in viewer panel, its drag handle and the header item under the mouse.
+    viewer: viewer::Viewer,
+    viewer_drag: bool,
+    viewer_hover: Option<viewer::ViewerHit>,
     settings_open: bool,
     settings_hover: Option<settings::Hit>,
     quick_hover: bool,
@@ -556,6 +562,44 @@ impl State {
         } else {
             0.0
         }
+    }
+
+    /// Width of the viewer panel in px, 0 when closed. The terminal keeps a minimum width.
+    fn viewer_px(&self) -> f32 {
+        if !self.viewer.open {
+            return 0.0;
+        }
+        let (w, _) = self.renderer.size();
+        let s = self.scale();
+        let max = (w - self.sidebar_px() - viewer::TERMINAL_MIN * s).max(viewer::MIN_WIDTH * s);
+        (self.viewer.width * s).clamp(viewer::MIN_WIDTH * s, max).round()
+    }
+
+    fn viewer_layout(&self) -> viewer::Layout {
+        let (w, h) = self.renderer.size();
+        let top = (chrome::TITLE_H * self.scale()).round();
+        viewer::Layout::new(w - self.viewer_px(), top, w, h, self.scale(), self.glyphs.cell_h)
+    }
+
+    /// Opens `url` in the panel; the terminal narrows to make room.
+    fn open_viewer(&mut self, url: &str, bg: Rgb) {
+        log_line(&format!("viewer open {url}"));
+        let was_open = self.viewer.open;
+        self.viewer.open = true;
+        let body = self.viewer_layout().body;
+        self.viewer.show(&self.window, &self.proxy, url, body, (bg.r, bg.g, bg.b));
+        if self.settings_open {
+            self.viewer.cover(true);
+        }
+        if !was_open || !self.viewer.open {
+            self.relayout();
+        }
+    }
+
+    fn close_viewer(&mut self) {
+        self.viewer.hide();
+        self.viewer_hover = None;
+        self.relayout();
     }
 
     fn quick_rect(&self) -> ui::Rect {
@@ -680,6 +724,8 @@ impl State {
 
     fn toggle_settings(&mut self) {
         self.settings_open = !self.settings_open;
+        // The WebView is a native window above the GPU surface: it would cover the settings card.
+        self.viewer.cover(self.settings_open);
         self.settings_scroll = 0.0;
         self.settings_hover = None;
         self.hover = None;
@@ -751,7 +797,7 @@ impl State {
         let pad = (PADDING * self.scale()).round();
         let top = (chrome::TITLE_H * self.scale()).round();
         let bottom = (BOTTOM_PAD * self.scale()).round();
-        let cols = ((w - ox - pad) / self.glyphs.cell_w - RESERVE_COLS).floor().max(2.0) as usize;
+        let cols = ((w - self.viewer_px() - ox - pad) / self.glyphs.cell_w - RESERVE_COLS).floor().max(2.0) as usize;
         let rows = ((h - top - bottom) / self.glyphs.cell_h).floor().max(1.0) as usize;
         (cols, rows)
     }
@@ -920,6 +966,9 @@ impl State {
             if let Some(session) = &mut tab.session {
                 session.resize(cols, rows, cw, ch);
             }
+        }
+        if self.viewer.open {
+            self.viewer.set_bounds(self.viewer_layout().body);
         }
         self.snap_cursor = true;
         self.mark_dirty();
@@ -1428,6 +1477,31 @@ impl State {
                 self.term_instances.push(ui::rounded(bx, (3.0 * s).round(), ui::alpha(fg_default, a)));
             }
         }
+        // Tables: a soft card in place of the borders, the header in the accent over a thin line,
+        // striped body rows and faint column lines.
+        let tables = tables::tables(&grid);
+        let mut table_at: Vec<Option<usize>> = vec![None; n];
+        for (k, t) in tables.iter().enumerate() {
+            table_at[t.top..=t.bottom].fill(Some(k));
+            let cx = |r: usize, c: usize| ox + c as f32 * cw + if c >= shift[r].1 { shift[r].0 } else { 0.0 };
+            let ry = |r: usize| oy + r as f32 * ch + row_dy[r];
+            let half = (0.5 * ch).round();
+            let (x0, x1) = (cx(t.top, t.left) + (0.5 * cw).round(), cx(t.top, t.right) + (0.5 * cw).round());
+            let (y0, y1) = (ry(t.top) + half, ry(t.bottom) + half);
+            let inset = (4.0 * s).round();
+            self.term_instances.push(ui::rounded([x0, y0, x1 - x0, y1 - y0], (8.0 * s).round(), ui::alpha(fg_default, 0.035)));
+            for (a, b) in t.rows.iter().skip(1).step_by(2) {
+                let band = [x0 + inset, ry(*a) - half + inset * 0.5, x1 - x0 - 2.0 * inset, (b - a + 1) as f32 * ch + 2.0 * half - inset];
+                self.term_instances.push(ui::rounded(band, (5.0 * s).round(), ui::alpha(fg_default, 0.04)));
+            }
+            let line_y = ry(t.header.1 + 1) + half;
+            let stroke = s.max(1.0).round();
+            self.term_instances.push(ui::rect([x0 + inset, line_y - stroke, x1 - x0 - 2.0 * inset, 2.0 * stroke], to_linear4(accent, 0.5)));
+            for &c in &t.seps {
+                let x = cx(t.top, c) + (0.5 * cw).round();
+                self.term_instances.push(ui::rect([x, line_y + inset, stroke, y1 - line_y - 2.0 * inset], ui::alpha(fg_default, 0.08)));
+            }
+        }
         // Queued messages: a faint card with a dim bar; the status row becomes a "Queued" chip and quiet hints.
         let mut no_queue = in_code.clone();
         if let Some((t, b)) = input {
@@ -1638,6 +1712,15 @@ impl State {
             if queued_dim[row] {
                 fg = if c == '❯' { accent } else { text_fg };
                 fg_a = 0.55;
+            }
+            if let Some(t) = table_at[row].map(|k| &tables[k]).filter(|t| col >= t.left && col <= t.right) {
+                // The card replaces the borders; the header text takes the accent.
+                if ('\u{2500}'..='\u{257F}').contains(&c) {
+                    c = ' ';
+                } else if row >= t.header.0 && row <= t.header.1 {
+                    fg = accent;
+                    bold = true;
+                }
             }
             if headers.iter().any(|h| h.row == row) {
                 // The pill replaces Claude's flat tab background.
@@ -2162,6 +2245,10 @@ impl App {
             let end = st.frame_instances.len();
             st.renderer.add_clip(start as u32, end as u32, [x0, top, w - x0, h - top]);
         }
+        if st.viewer.open {
+            let l = st.viewer_layout();
+            viewer::draw(&mut st.frame_instances, &mut st.glyphs, &self.themes[self.theme], &l, &st.viewer, st.viewer_hover, accent, time);
+        }
         let chrome = st.chrome();
         let title = st.tabs[st.active].display_name().to_string();
         let title_x = st.origin().0;
@@ -2208,6 +2295,7 @@ impl App {
                 type_glow: self.config.type_glow,
                 erase_fade: self.config.erase_fade,
                 type_white: self.config.type_white,
+                viewer: self.config.viewer,
                 type_color: st.type_color,
                 sound_file: self.config.done_sound.as_ref().map(|p| p.to_string_lossy().to_string()),
                 folder: self
@@ -2384,6 +2472,9 @@ impl ApplicationHandler<UserEvent> for App {
             sidebar_visible: true,
             sidebar_width: self.config.sidebar_width.clamp(sidebar::MIN_WIDTH, sidebar::MAX_WIDTH),
             resizing: false,
+            viewer: viewer::Viewer::new(self.config.viewer_width),
+            viewer_drag: false,
+            viewer_hover: None,
             settings_open: false,
             settings_hover: None,
             quick_hover: false,
@@ -2470,6 +2561,10 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Usage(u) => {
                 st.usage = Some(u);
                 return st.mark_dirty();
+            }
+            UserEvent::Viewer(e) => {
+                st.viewer.on_event(e);
+                return st.window.request_redraw();
             }
         };
         let Some(index) = st.tabs.iter().position(|t| t.id == id) else {
@@ -2691,6 +2786,17 @@ impl ApplicationHandler<UserEvent> for App {
                                 st.sidebar_visible = !st.sidebar_visible;
                                 return st.relayout();
                             }
+                            // Shows or hides the viewer, on the last page it showed.
+                            "a" => {
+                                if st.viewer.open {
+                                    st.close_viewer();
+                                } else if !st.viewer.url.is_empty() {
+                                    let url = st.viewer.url.clone();
+                                    let bg = self.themes[self.theme].colors[BACKGROUND];
+                                    st.open_viewer(&url, bg);
+                                }
+                                return;
+                            }
                             _ => {}
                         }
                     }
@@ -2798,6 +2904,28 @@ impl ApplicationHandler<UserEvent> for App {
                         st.relayout();
                     }
                     return;
+                }
+                if st.viewer_drag {
+                    let w = st.renderer.size().0;
+                    let logical = ((w - position.x as f32) / st.scale()).max(viewer::MIN_WIDTH);
+                    if (logical - st.viewer.width).abs() >= 0.5 {
+                        st.viewer.width = logical;
+                        st.relayout();
+                    }
+                    return;
+                }
+                if st.viewer.open && !st.settings_open && st.launcher.is_none() && st.menu.is_none() {
+                    let hit = st.viewer_layout().hit(position.x as f32, position.y as f32);
+                    if hit != st.viewer_hover {
+                        st.viewer_hover = hit;
+                        st.window.request_redraw();
+                    }
+                    match hit {
+                        Some(viewer::ViewerHit::Resize) => return st.set_cursor_icon(CursorIcon::ColResize),
+                        Some(viewer::ViewerHit::Header) => return st.set_cursor_icon(CursorIcon::Default),
+                        Some(_) => return st.set_cursor_icon(CursorIcon::Pointer),
+                        None => {}
+                    }
                 }
                 if let Some(m) = &st.launcher {
                     let (w, h) = st.renderer.size();
@@ -3054,6 +3182,31 @@ impl ApplicationHandler<UserEvent> for App {
                     annotate::open_url(update::RELEASES);
                     return;
                 }
+                // Viewer panel: the drag handle, then the header buttons. A click elsewhere gives the keyboard back.
+                if !st.settings_open && st.viewer.open && button == MouseButton::Left {
+                    if !pressed && std::mem::take(&mut st.viewer_drag) {
+                        self.config.viewer_width = st.viewer.width;
+                        config::save("viewer_width", &format!("{}", st.viewer.width.round()));
+                        return;
+                    }
+                    if pressed {
+                        match st.viewer_layout().hit(st.mouse_px.x as f32, st.mouse_px.y as f32) {
+                            Some(viewer::ViewerHit::Resize) => {
+                                st.viewer_drag = true;
+                                return;
+                            }
+                            Some(viewer::ViewerHit::Back) => return st.viewer.back(),
+                            Some(viewer::ViewerHit::Reload) => {
+                                st.viewer.reload();
+                                return st.window.request_redraw();
+                            }
+                            Some(viewer::ViewerHit::Browser) => return annotate::open_url(&st.viewer.url),
+                            Some(viewer::ViewerHit::Close) => return st.close_viewer(),
+                            Some(viewer::ViewerHit::Header) => return,
+                            None => st.viewer.focus_parent(),
+                        }
+                    }
+                }
                 // Top-right quick action: advance the active session to its next triage step.
                 if !st.settings_open && pressed && button == MouseButton::Left && st.on_quick(st.mouse_px.x as f32, st.mouse_px.y as f32) {
                     let target = quick::next(st.tabs[st.active].mark).0;
@@ -3135,6 +3288,11 @@ impl ApplicationHandler<UserEvent> for App {
                         settings::Hit::TypeColor => {
                             st.slider_drag = true;
                             st.type_color = st.settings_layout(self.themes.len()).type_color_at(st.mouse_px.x as f32);
+                            st.window.request_redraw();
+                        }
+                        settings::Hit::Viewer => {
+                            self.config.viewer = !self.config.viewer;
+                            config::save("viewer", if self.config.viewer { "true" } else { "false" });
                             st.window.request_redraw();
                         }
                         settings::Hit::TypeWhite => {
@@ -3237,6 +3395,10 @@ impl ApplicationHandler<UserEvent> for App {
                     if let Some(i) = st.link_at(st.mouse_px) {
                         if st.links[i].copy {
                             st.select_link(i);
+                        } else if let Some(url) = viewer::viewable(&st.links[i].url).filter(|_| self.config.viewer) {
+                            // Artifacts and local HTML pages open in the panel, next to the session.
+                            let bg = self.themes[self.theme].colors[BACKGROUND];
+                            st.open_viewer(&url, bg);
                         } else {
                             annotate::open_url(&st.links[i].url);
                         }
@@ -3282,7 +3444,7 @@ impl ApplicationHandler<UserEvent> for App {
         };
         let next_pause = st.run_pauses();
         // 60 fps for UI effects, 30 fps for the backdrop alone, otherwise sleep.
-        let ui = st.tabs.iter().any(|t| t.working() || t.done || t.bell) || st.rename.is_some() || st.accent_fading() || !st.glows.is_empty();
+        let ui = st.tabs.iter().any(|t| t.working() || t.done || t.bell) || st.rename.is_some() || st.accent_fading() || !st.glows.is_empty() || (st.viewer.open && st.viewer.loading);
         let frame = if ui {
             Some(FRAME_UI)
         } else if st.focused && (st.animate_bg || st.cursor_visible) {

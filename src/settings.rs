@@ -24,6 +24,7 @@ pub enum Hit {
     EraseFade,
     TypeWhite,
     TypeColor,
+    Viewer,
     SoundFile,
     SoundReset,
     Folder,
@@ -61,6 +62,7 @@ pub struct Layout {
     erase_fade: Rect,
     type_white: Rect,
     type_color: Rect,
+    viewer: Rect,
     auto_update: Rect,
     footer_y: f32,
     /// Scroll offset in px and its maximum: the card is never taller than the window.
@@ -130,6 +132,8 @@ impl Layout {
         y += control_h + gap;
         let type_color = [pad, y, content_w, control_h];
         y += control_h + gap;
+        let viewer = [pad, y, content_w, control_h];
+        y += control_h + gap;
         let auto_update = [pad, y, content_w, control_h];
         y += control_h + section;
         let footer_y = y;
@@ -172,6 +176,7 @@ impl Layout {
             erase_fade: shift(erase_fade),
             type_white: shift(type_white),
             type_color: shift(type_color),
+            viewer: shift(viewer),
             auto_update: shift(auto_update),
             footer_y: footer_y + oy,
             scroll,
@@ -234,6 +239,9 @@ impl Layout {
         if inside(self.type_color, x, y) {
             return Hit::TypeColor;
         }
+        if inside(self.viewer, x, y) {
+            return Hit::Viewer;
+        }
         if inside(self.auto_update, x, y) {
             return Hit::AutoUpdate;
         }
@@ -278,6 +286,7 @@ pub struct View {
     pub type_glow: bool,
     pub erase_fade: bool,
     pub type_white: bool,
+    pub viewer: bool,
     /// Strength of the typing effects, 0 to 1.
     pub type_color: f32,
     /// Chosen completion sound; None = the default chime.
@@ -598,6 +607,17 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, themes: &[Theme], 
     out.push(rounded([t[0], t[1], fill, t[3]], t[3] * 0.5, v.accent));
     let knob = (ch * 0.42).round();
     out.push(rounded([t[0] + fill - knob, t[1] + t[3] * 0.5 - knob, 2.0 * knob, 2.0 * knob], knob, [1.0, 1.0, 1.0, 0.95]));
+    toggle_row(
+        out,
+        glyphs,
+        l,
+        l.viewer,
+        "Open artifacts in the built-in viewer",
+        v.viewer,
+        hot(Hit::Viewer),
+        v.accent,
+        fg,
+    );
     toggle_row(
         out,
         glyphs,
