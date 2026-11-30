@@ -37,9 +37,18 @@ fn parse_mark(s: &str) -> Mark {
     }
 }
 
-/// Tab-separated lines: id, program, cwd, name, mark, color, title. The first line holds the active index.
 pub fn save(tabs: &[Saved], active: usize) {
     let Some(path) = file() else { return };
+    let out = encode(tabs, active);
+    // Write then rename: a crash mid-write never leaves a truncated file.
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, out).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// Tab-separated lines: id, program, cwd, name, mark, color, title. The first line holds the active index.
+pub fn encode(tabs: &[Saved], active: usize) -> String {
     let mut out = format!("active\t{active}\n");
     for t in tabs {
         let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
@@ -54,17 +63,17 @@ pub fn save(tabs: &[Saved], active: usize) {
             t.title.as_deref().map(clean).unwrap_or_default(),
         ));
     }
-    // Write then rename: a crash mid-write never leaves a truncated file.
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, out).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    out
 }
 
 pub fn load() -> (Vec<Saved>, usize) {
-    let Some(text) = file().and_then(|p| std::fs::read_to_string(p).ok()) else {
-        return (Vec::new(), 0);
-    };
+    match file().and_then(|p| std::fs::read_to_string(p).ok()) {
+        Some(text) => decode(&text),
+        None => (Vec::new(), 0),
+    }
+}
+
+pub fn decode(text: &str) -> (Vec<Saved>, usize) {
     let mut active = 0;
     let mut tabs = Vec::new();
     for line in text.lines() {
@@ -95,7 +104,7 @@ pub fn is_claude(program: &str) -> bool {
 }
 
 /// Claude stores the transcripts of a folder in ~/.claude/projects/<path with every non-alphanumeric char as '-'>.
-fn project_dir(cwd: &Path) -> Option<PathBuf> {
+pub fn project_dir(cwd: &Path) -> Option<PathBuf> {
     let home = std::env::var_os("USERPROFILE")?;
     let slug: String = cwd
         .to_string_lossy()
@@ -107,7 +116,11 @@ fn project_dir(cwd: &Path) -> Option<PathBuf> {
 
 /// A conversation exists once Claude wrote its transcript (after the first message).
 pub fn transcript_exists(cwd: &Path, id: &str) -> bool {
-    project_dir(cwd).is_some_and(|d| d.join(format!("{id}.jsonl")).is_file())
+    transcript_path(cwd, id).is_some_and(|p| p.is_file())
+}
+
+pub fn transcript_path(cwd: &Path, id: &str) -> Option<PathBuf> {
+    project_dir(cwd).map(|d| d.join(format!("{id}.jsonl")))
 }
 
 /// Most recently written conversation of a folder, optionally newer than `after`, not in `exclude`.

@@ -1,5 +1,9 @@
 //! Built-in viewer for artifacts and local HTML pages: a WebView2 panel on the right of the terminal,
 //! under a header that DW draws itself. The WebView starts on first use and lives on, hidden, after close.
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
 use winit::event_loop::EventLoopProxy;
 use winit::window::Window;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
@@ -28,6 +32,7 @@ pub enum ViewerEvent {
 pub enum ViewerHit {
     Back,
     Reload,
+    Lock,
     Browser,
     Close,
     Resize,
@@ -38,11 +43,86 @@ pub struct Viewer {
     context: WebContext,
     view: Option<WebView>,
     pub open: bool,
+    /// Locked: the panel stays on screen for every tab, and follows the session that opened it.
+    pub locked: bool,
+    /// Address of the page on screen; `requested` is the one DW asked for.
     pub url: String,
+    pub requested: String,
     pub title: String,
     pub loading: bool,
     /// Panel width in logical px.
     pub width: f32,
+    /// Paint color before the page, from the theme of the last open.
+    pub bg: (u8, u8, u8),
+    /// Local page on screen and its last write time.
+    stamp: Option<(PathBuf, SystemTime)>,
+    reloaded_at: Option<Instant>,
+}
+
+/// Two reloads of the same page keep at least this gap.
+const RELOAD_GAP: Duration = Duration::from_millis(1500);
+
+/// Cheap test before `viewable`: artifacts and links that end in .html.
+pub fn candidate(link: &str) -> bool {
+    let lower = link.to_ascii_lowercase();
+    (lower.contains("claude.ai/") && lower.contains("/artifact")) || lower.ends_with(".html") || lower.ends_with(".htm")
+}
+
+/// Local path of a file:/// address, with the %XX escapes decoded.
+fn file_path(url: &str) -> Option<PathBuf> {
+    let rest = url.strip_prefix("file:///")?;
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(a), Some(b)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((a * 16 + b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    Some(PathBuf::from(String::from_utf8_lossy(&out).into_owned()))
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Artifact links one session has shown, to tell a new one from an old one.
+/// A link is known by its address and the text before it: the nearest text row above and
+/// the start of its own row. The same address printed again in a new place counts as new.
+#[derive(Default)]
+pub struct Tracker {
+    keys: HashSet<(String, String)>,
+    cols: usize,
+    seeded: bool,
+}
+
+impl Tracker {
+    /// Takes the links on the live screen, top to bottom, and returns the new ones.
+    /// The first call, and the first call after the width changes (text reflows), only learns.
+    pub fn update(&mut self, found: Vec<(String, String)>, cols: usize) -> Vec<String> {
+        if self.keys.len() > 4000 {
+            self.keys.clear();
+            self.seeded = false;
+        }
+        let learn = !self.seeded || cols != self.cols;
+        self.seeded = true;
+        self.cols = cols;
+        let mut fresh = Vec::new();
+        for (url, context) in found {
+            if self.keys.insert((url.clone(), context)) && !learn {
+                fresh.push(url);
+            }
+        }
+        fresh
+    }
 }
 
 /// URL the viewer shows for a link: claude.ai artifacts and local HTML files. None = the browser keeps it.
@@ -63,21 +143,59 @@ impl Viewer {
             context: WebContext::new(crate::config::data_dir().map(|d| d.join("WebView"))),
             view: None,
             open: false,
+            locked: false,
             url: String::new(),
+            requested: String::new(),
             title: String::new(),
             loading: false,
             width,
+            bg: (0, 0, 0),
+            stamp: None,
+            reloaded_at: None,
         }
+    }
+
+    /// Reloads the page when its local file changed on disk. Returns true on a reload.
+    pub fn poll_file(&mut self) -> bool {
+        if !self.open {
+            return false;
+        }
+        let Some(path) = file_path(&self.url) else {
+            self.stamp = None;
+            return false;
+        };
+        let Some(now) = modified(&path) else {
+            return false;
+        };
+        let changed = matches!(&self.stamp, Some((p, t)) if *p == path && *t != now);
+        self.stamp = Some((path, now));
+        if changed {
+            crate::log_line("viewer: page changed on disk");
+            self.reload();
+        }
+        changed
+    }
+
+    /// Reloads the page after the session printed its address again, at most once per RELOAD_GAP.
+    pub fn refresh(&mut self) {
+        if self.reloaded_at.is_some_and(|t| t.elapsed() < RELOAD_GAP) {
+            return;
+        }
+        self.reloaded_at = Some(Instant::now());
+        self.reload();
     }
 
     /// Opens the panel on `url`. `body` is the WebView rect in physical px; `bg` paints it before the page.
     pub fn show(&mut self, window: &Window, proxy: &EventLoopProxy<UserEvent>, url: &str, body: Rect, bg: (u8, u8, u8)) {
         self.open = true;
         self.loading = true;
+        self.bg = bg;
+        self.requested = url.to_string();
         if self.url != url {
             self.url = url.to_string();
             self.title.clear();
         }
+        self.stamp = file_path(url).and_then(|p| modified(&p).map(|t| (p, t)));
         if let Some(view) = &self.view {
             let _ = view.load_url(url);
             let _ = view.set_visible(true);
@@ -116,6 +234,7 @@ impl Viewer {
     /// Hides the panel; the page and the sign-in stay for the next open.
     pub fn hide(&mut self) {
         self.open = false;
+        self.locked = false;
         self.loading = false;
         if let Some(view) = &self.view {
             let _ = view.set_visible(false);
@@ -192,8 +311,10 @@ pub struct Layout {
     pub header: Rect,
     pub body: Rect,
     handle: Rect,
-    buttons: [Rect; 4],
+    buttons: [Rect; 5],
 }
+
+const NAMES: [ViewerHit; 5] = [ViewerHit::Back, ViewerHit::Reload, ViewerHit::Lock, ViewerHit::Browser, ViewerHit::Close];
 
 impl Layout {
     /// `x` is the left edge of the panel, `top` the bottom of the title strip.
@@ -206,10 +327,12 @@ impl Layout {
         let pad = (6.0 * s).round();
         let by = top + ((header_h - b) * 0.5).round();
         let right = w - pad;
+        let gap = (2.0 * s).round();
         let buttons = [
             [x + pad, by, b, b],
-            [x + pad + b + (2.0 * s).round(), by, b, b],
-            [right - 2.0 * b - (2.0 * s).round(), by, b, b],
+            [x + pad + b + gap, by, b, b],
+            [right - 3.0 * b - 2.0 * gap, by, b, b],
+            [right - 2.0 * b - gap, by, b, b],
             [right - b, by, b, b],
         ];
         let hw = (HANDLE * s).round();
@@ -220,9 +343,8 @@ impl Layout {
         if inside(self.handle, x, y) {
             return Some(ViewerHit::Resize);
         }
-        let names = [ViewerHit::Back, ViewerHit::Reload, ViewerHit::Browser, ViewerHit::Close];
         if let Some(i) = self.buttons.iter().position(|b| inside(*b, x, y)) {
-            return Some(names[i]);
+            return Some(NAMES[i]);
         }
         inside(self.header, x, y).then_some(ViewerHit::Header)
     }
@@ -242,14 +364,21 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, theme: &Theme, l: 
     out.push(rect([l.panel[0], l.panel[1], line, l.panel[3]], alpha(if hot_edge { accent } else { fg }, if hot_edge { 0.8 } else { 0.10 })));
     out.push(rect([h[0], h[1] + h[3] - line, h[2], line], alpha(fg, 0.08)));
 
-    let icons = ['←', '↻', '↗', '✕'];
-    let names = [ViewerHit::Back, ViewerHit::Reload, ViewerHit::Browser, ViewerHit::Close];
+    let icons = ['←', '↻', ' ', '↗', '✕'];
     for (i, b) in l.buttons.iter().enumerate() {
-        let hot = hover == Some(names[i]);
-        if hot {
+        let hot = hover == Some(NAMES[i]);
+        let locked = NAMES[i] == ViewerHit::Lock && v.locked;
+        if locked {
+            out.push(rounded(*b, (6.0 * s).round(), alpha(accent, if hot { 0.26 } else { 0.16 })));
+        } else if hot {
             out.push(rounded(*b, (6.0 * s).round(), alpha(fg, 0.10)));
         }
-        glyph_centered(out, glyphs, *b, icons[i], alpha(fg, if hot { 0.95 } else { 0.6 }), 0);
+        let color = if locked { accent } else { alpha(fg, if hot { 0.95 } else { 0.6 }) };
+        if NAMES[i] == ViewerHit::Lock {
+            lock_icon(out, *b, s, v.locked, color);
+        } else {
+            glyph_centered(out, glyphs, *b, icons[i], color, 0);
+        }
     }
     let ch = glyphs.cell_h;
     let tx = l.buttons[1][0] + l.buttons[1][2] + (10.0 * s).round();
@@ -270,6 +399,26 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, theme: &Theme, l: 
             out.push(rect([x0, h[1] + h[3] - 2.0 * line, x1 - x0, 2.0 * line], alpha(accent, 0.9)));
         }
     }
+}
+
+/// Padlock drawn from rects: a body and a shackle, the shackle raised and open when unlocked.
+fn lock_icon(out: &mut Vec<Instance>, b: Rect, s: f32, closed: bool, color: [f32; 4]) {
+    let t = (1.5 * s).round().max(1.0);
+    let bw = (b[2] * 0.42).round();
+    let bh = (b[3] * 0.30).round();
+    let x = (b[0] + (b[2] - bw) * 0.5).round();
+    let y = (b[1] + b[3] * 0.50).round();
+    out.push(rounded([x, y, bw, bh], (2.0 * s).round(), color));
+    let sw = (bw * 0.64).round();
+    let sh = (b[3] * 0.20).round();
+    let sx = (x + (bw - sw) * 0.5).round();
+    let lift = if closed { 0.0 } else { (2.5 * s).round() };
+    let top = y - sh - lift;
+    out.push(rect([sx, top, sw, t], color));
+    out.push(rect([sx, top, t, sh + lift], color));
+    // Open: the right leg stops short of the body.
+    let right_h = if closed { sh } else { sh - lift.min(sh * 0.5) };
+    out.push(rect([sx + sw - t, top, t, right_h], color));
 }
 
 #[cfg(test)]
@@ -294,9 +443,31 @@ mod tests {
         let l = Layout::new(1000.0, 34.0, 1600.0, 900.0, 1.0, 20.0);
         assert_eq!(l.body[1], l.header[1] + l.header[3]);
         assert_eq!(l.hit(1000.0, 400.0), Some(ViewerHit::Resize));
-        let close = l.buttons[3];
+        let close = l.buttons[4];
         assert_eq!(l.hit(close[0] + 2.0, close[1] + 2.0), Some(ViewerHit::Close));
+        let lock = l.buttons[2];
+        assert_eq!(l.hit(lock[0] + 2.0, lock[1] + 2.0), Some(ViewerHit::Lock));
         assert_eq!(l.hit(1300.0, l.header[1] + 3.0), Some(ViewerHit::Header));
         assert_eq!(l.hit(1300.0, 500.0), None);
+    }
+
+    #[test]
+    fn tracker_reports_new_links_only() {
+        let k = |u: &str, c: &str| (u.to_string(), c.to_string());
+        let mut t = Tracker::default();
+        assert!(t.update(vec![k("a", "x")], 80).is_empty(), "first pass learns");
+        assert!(t.update(vec![k("a", "x")], 80).is_empty());
+        assert_eq!(t.update(vec![k("a", "x"), k("b", "y")], 80), vec!["b".to_string()]);
+        // Same address, new place: printed again.
+        assert_eq!(t.update(vec![k("a", "z")], 80), vec!["a".to_string()]);
+        // Reflow: learn only.
+        assert!(t.update(vec![k("c", "w")], 100).is_empty());
+    }
+
+    #[test]
+    fn file_urls_decode() {
+        assert_eq!(file_path("file:///C:/My%20Docs/r.html#top"), Some(PathBuf::from("C:/My Docs/r.html")));
+        assert_eq!(file_path("https://claude.ai/x"), None);
+        assert!(candidate("https://claude.ai/code/artifact/12") && candidate(r"C:\a\B.HTML") && !candidate("https://x.com"));
     }
 }

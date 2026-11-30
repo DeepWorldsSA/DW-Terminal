@@ -85,6 +85,8 @@ pub struct TabView<'a> {
     pub flash: f32,
     /// Rename buffer, and whether the whole name is selected.
     pub editing: Option<(&'a str, bool)>,
+    /// Sync state after the title, dimmed ("sync 40 %", "on PC-X").
+    pub note: Option<&'a str>,
 }
 
 pub enum Row<'a> {
@@ -512,7 +514,15 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, theme: &Theme, l: 
         }
 
         let title_color = if tab.active { fg } else { alpha(fg, 0.78 * quiet) };
-        text(out, glyphs, text_x, line, tab.title, title_color, right - text_x, 0);
+        let note_w = tab.note.map_or(0.0, |n| text_width(glyphs, n) + (6.0 * s).round());
+        let title_room = (right - text_x - note_w).max((right - text_x) * 0.4);
+        let end = text(out, glyphs, text_x, line, tab.title, title_color, title_room, 0);
+        if let Some(note) = tab.note {
+            let x = end + (6.0 * s).round();
+            if x < right {
+                text(out, glyphs, x, line, note, alpha(fg, 0.4 * quiet), right - x, 0);
+            }
+        }
 
         if to_test {
             let hot = d.hover == Some(Hit::Approve(i));

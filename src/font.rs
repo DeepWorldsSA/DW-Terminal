@@ -89,6 +89,8 @@ pub struct GlyphCache {
     pub cell_h: f32,
     baseline: f32,
     pub small_w: f32,
+    /// Middle of the lowercase letters, from the top of the cell.
+    pub text_mid: f32,
     /// Offset that centers a small glyph on a normal text line.
     small_top: f32,
 }
@@ -142,6 +144,7 @@ impl GlyphCache {
             cell_w: 0.0,
             cell_h: 0.0,
             baseline: 0.0,
+            text_mid: 0.0,
             small_w: 0.0,
             small_top: 0.0,
         };
@@ -161,6 +164,7 @@ impl GlyphCache {
         self.cell_w = adv.round().max(1.0);
         self.cell_h = line_h;
         self.baseline = baseline.round();
+        self.text_mid = (baseline - 0.27 * font_px).round();
 
         let small_px = (font_px * 0.8).round();
         self.font_px = font_px;

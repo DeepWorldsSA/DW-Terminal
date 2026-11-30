@@ -28,6 +28,7 @@ pub enum Hit {
     SoundFile,
     SoundReset,
     Folder,
+    Sync,
     Close,
     Card,
     Outside,
@@ -48,6 +49,8 @@ pub struct Layout {
     plus: Rect,
     folder_label_y: f32,
     folder: Rect,
+    sync_label_y: f32,
+    sync: Rect,
     bg_label_y: f32,
     animate: Rect,
     smooth: Rect,
@@ -104,6 +107,10 @@ impl Layout {
         let folder_label_y = y;
         y += cell_h + gap;
         let folder = [pad, y, content_w, control_h];
+        y += control_h + section;
+        let sync_label_y = y;
+        y += cell_h + gap;
+        let sync = [pad, y, content_w, control_h];
         y += control_h + section;
         let bg_label_y = y;
         y += cell_h + gap;
@@ -162,6 +169,8 @@ impl Layout {
             plus: shift(plus),
             folder_label_y: folder_label_y + oy,
             folder: shift(folder),
+            sync_label_y: sync_label_y + oy,
+            sync: shift(sync),
             bg_label_y: bg_label_y + oy,
             animate: shift(animate),
             smooth: shift(smooth),
@@ -251,6 +260,9 @@ impl Layout {
         if inside(self.folder, x, y) {
             return Hit::Folder;
         }
+        if inside(self.sync, x, y) {
+            return Hit::Sync;
+        }
         Hit::Card
     }
 
@@ -292,6 +304,8 @@ pub struct View {
     /// Chosen completion sound; None = the default chime.
     pub sound_file: Option<String>,
     pub folder: String,
+    /// Signed-in sync account ("user@host"), empty when signed out.
+    pub sync: String,
     pub hover: Option<Hit>,
     pub accent: [f32; 4],
 }
@@ -456,6 +470,17 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, themes: &[Theme], 
         action_w,
         STYLE_BOLD,
     );
+
+    text(out, glyphs, l.pad_x(), l.sync_label_y, "Sync conversations", alpha(fg, 0.45), label_w, STYLE_SMALL);
+    let r = l.sync;
+    out.push(rounded(r, radius, alpha(fg, if hot(Hit::Sync) { 0.12 } else { 0.06 })));
+    let ry = r[1] + ((r[3] - ch) * 0.5).round();
+    let (account, action) = if v.sync.is_empty() { ("Not signed in", "Sign in…") } else { (v.sync.as_str(), "Sign out") };
+    let action_w = crate::ui::text_width(glyphs, action);
+    let room = r[2] - 3.0 * l.inner - action_w;
+    let account_color = if v.sync.is_empty() { dim } else { fg };
+    text(out, glyphs, r[0] + l.inner, ry, account, account_color, room, 0);
+    text(out, glyphs, r[0] + r[2] - l.inner - action_w, ry, action, v.accent, action_w, STYLE_BOLD);
 
     toggle_row(
         out,

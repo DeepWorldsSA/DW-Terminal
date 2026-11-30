@@ -24,6 +24,13 @@ pub fn rounded(r: Rect, radius: f32, color: [f32; 4]) -> Instance {
     }
 }
 
+/// Rounded rect with square top and/or bottom corners, for a block that the screen edge cuts.
+pub fn rounded_cut(r: Rect, radius: f32, color: [f32; 4], top: bool, bottom: bool) -> Instance {
+    let mut i = rounded(r, radius, color);
+    i.uv[3] = (u8::from(top) | (u8::from(bottom) << 1)) as f32;
+    i
+}
+
 pub fn rect(r: Rect, color: [f32; 4]) -> Instance {
     Instance {
         pos: [r[0], r[1]],

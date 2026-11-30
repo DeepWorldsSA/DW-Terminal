@@ -7,6 +7,7 @@ mod chrome;
 mod config;
 mod dwrite;
 mod font;
+mod hook;
 mod input;
 mod launcher;
 mod menu;
@@ -19,6 +20,9 @@ mod session;
 mod settings;
 mod sound;
 mod sidebar;
+mod sync;
+mod sync_crypto;
+mod sync_form;
 mod tables;
 mod theme;
 mod ui;
@@ -86,6 +90,10 @@ const CODE_INDENT: f32 = 2.0;
 const ACCENT_FADE: Duration = Duration::from_millis(450);
 // A session counts as working while it produced output during this window.
 const ACTIVITY_WINDOW: Duration = Duration::from_millis(1200);
+/// Quiet time after the owner session prints before the viewer looks for new artifacts.
+const ARTIFACT_SETTLE: Duration = Duration::from_millis(400);
+/// Air between the items of a menu or the agent list, in cell heights.
+const LIST_GAP: f32 = 0.4;
 // Delay between parking a session and freezing its process: lets an interrupted turn settle.
 const PAUSE_DELAY: Duration = Duration::from_millis(1500);
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
@@ -123,9 +131,19 @@ fn resize_cursor(d: winit::window::ResizeDirection) -> CursorIcon {
     }
 }
 
-/// Shell titles are often a full exe path: keep the file name only.
+/// A status glyph Claude puts before its title: the spinner frames and the idle star.
+fn is_status_glyph(c: char) -> bool {
+    ('\u{2800}'..='\u{28FF}').contains(&c) || matches!(c, '✳' | '✻' | '✽' | '✶' | '✢' | '·' | '◐' | '◓' | '◑' | '◒')
+}
+
+/// Shell titles are often a full exe path: keep the file name only. Claude's status glyph goes:
+/// the tab shows the state with its own spinner.
 fn clean_title(title: &str) -> String {
     let t = title.trim();
+    let t = match t.chars().next() {
+        Some(c) if is_status_glyph(c) => t[c.len_utf8()..].trim_start(),
+        _ => t,
+    };
     if t.contains(['\\', '/']) && !t.contains(" - ") {
         if let Some(name) = t.rsplit(['\\', '/']).next().filter(|n| !n.is_empty()) {
             return name.to_string();
@@ -138,13 +156,47 @@ fn clean_title(title: &str) -> String {
 fn is_generic_claude_title(title: &str) -> bool {
     let t = title.trim_start();
     let rest = match t.chars().next() {
-        Some(c) if c == '✳' || ('\u{2800}'..='\u{28FF}').contains(&c) => &t[c.len_utf8()..],
+        Some(c) if is_status_glyph(c) => &t[c.len_utf8()..],
         _ => t,
     };
     rest.trim() == "Claude Code"
 }
 
 /// An instance belongs to the scrolling region when its center is in it.
+/// Spaces the items of a list (row ranges, top to bottom) by `gap` px without moving the last one:
+/// item k of m moves up (m-1-k) gaps, the rows above the list move up (m-1) gaps. `cap` limits the total.
+fn spread_rows(dy: &mut [f32], items: &[(usize, usize)], gap: f32, cap: f32) {
+    let m = items.len();
+    if m < 2 {
+        return;
+    }
+    let g = gap.min(cap / (m - 1) as f32).round();
+    for d in &mut dy[..items[0].0] {
+        *d -= (m - 1) as f32 * g;
+    }
+    for (k, &(first, last)) in items.iter().enumerate() {
+        for d in &mut dy[first..=last] {
+            *d -= (m - 1 - k) as f32 * g;
+        }
+    }
+}
+
+/// Cells a column moves left: the hidden URL parts of the chips before it. `pull` is sorted.
+fn pulled(pull: &[(usize, usize)], col: usize) -> usize {
+    pull.iter().filter(|&&(from, _)| col >= from).map(|&(_, k)| k).sum()
+}
+
+/// Grid column of a drawn column, the inverse of `pulled`.
+fn unpull(pull: &[(usize, usize)], drawn: usize) -> usize {
+    let mut col = drawn;
+    for &(from, k) in pull {
+        if col + k >= from {
+            col += k;
+        }
+    }
+    col
+}
+
 fn in_region(i: &Instance, top: f32, bottom: f32) -> bool {
     let cy = i.pos[1] + i.size[1] * 0.5;
     i.size[1] > 0.0 && cy >= top && cy < bottom
@@ -227,6 +279,32 @@ struct Tab {
     pause_at: Option<Instant>,
     /// When a task finished in this session while it was in the background.
     flash_at: Option<Instant>,
+    /// Last page of the viewer for this session, and whether the panel was open on it.
+    viewer_url: String,
+    viewer_open: bool,
+    artifacts: viewer::Tracker,
+    sync: TabSync,
+    /// Folder of the PC that created the tab, for a tab from the shared list.
+    sync_cwd: Option<String>,
+    /// Added from the shared list: its transcript may not be here yet.
+    from_remote: bool,
+    /// The server answered for this tab: activation no longer waits for it.
+    gate_done: bool,
+    /// Sidebar text for the sync state.
+    note: String,
+    /// Key the session hook of this tab answers with (DWTERM_TAB). Lives as long as the tab.
+    hook_key: String,
+}
+
+/// Sync state of a Claude tab.
+#[derive(Clone, PartialEq)]
+enum TabSync {
+    Off,
+    Checking,
+    Downloading(u8),
+    Live,
+    /// Another PC runs the conversation: read-only here.
+    Held(String),
 }
 
 impl Tab {
@@ -255,6 +333,34 @@ impl Tab {
             paused: false,
             pause_at: None,
             flash_at: None,
+            viewer_url: String::new(),
+            viewer_open: false,
+            artifacts: viewer::Tracker::default(),
+            sync: TabSync::Off,
+            sync_cwd: None,
+            from_remote: false,
+            gate_done: false,
+            note: String::new(),
+            hook_key: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
+    fn set_sync(&mut self, s: TabSync) {
+        self.note = match &s {
+            TabSync::Downloading(p) => format!("sync {p} %"),
+            TabSync::Held(holder) => format!("on {holder}"),
+            _ => String::new(),
+        };
+        self.sync = s;
+    }
+
+    /// Thaws the child even when the sync keeps it read-only: before a close or a restart.
+    fn thaw(&mut self) {
+        if self.paused {
+            if let Some(pid) = self.session.as_ref().and_then(|s| s.pid) {
+                process::set_suspended(pid, false);
+            }
+            self.paused = false;
         }
     }
 
@@ -314,12 +420,22 @@ impl Tab {
         if self.paused == paused {
             return;
         }
+        // Read-only or waiting for a download: only the sync thaws it.
+        if !paused && matches!(self.sync, TabSync::Held(_) | TabSync::Downloading(_)) {
+            return;
+        }
         if let Some(pid) = self.session.as_ref().and_then(|s| s.pid) {
             if process::set_suspended(pid, paused) {
                 self.paused = paused;
             }
         }
     }
+}
+
+/// Path of this exe for the session hook, computed once.
+fn hook_exe() -> Option<&'static std::path::Path> {
+    static EXE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| std::env::current_exe().ok()).as_deref()
 }
 
 /// Picks the conversation id of a new Claude session and removes the id flags from `args`
@@ -348,13 +464,32 @@ fn take_claude_id(args: &mut Vec<String>, cwd: Option<&std::path::Path>, claimed
 }
 
 /// Starts the process of a tab. Claude gets --resume when its transcript exists, else --session-id.
-fn start_session(proxy: &EventLoopProxy<UserEvent>, tab: &mut Tab, cols: usize, rows: usize, cell_w: f32, cell_h: f32) {
+/// A downloaded transcript replaces the local one first: no Claude runs on it yet.
+#[allow(clippy::too_many_arguments)]
+fn start_session(proxy: &EventLoopProxy<UserEvent>, sync: &sync::Handle, tab: &mut Tab, cols: usize, rows: usize, cell_w: f32, cell_h: f32) {
     let mut args = tab.launch.args.clone();
-    if persist::is_claude(&tab.launch.program) {
+    let claude = persist::is_claude(&tab.launch.program);
+    if claude {
+        if let (Some(id), Some(cwd)) = (&tab.claude_id, tab.launch.cwd.as_deref())
+            && let Some(ok) = sync::install(cwd, id)
+        {
+            sync.send(sync::Cmd::Installed { id: id.clone(), ok });
+        }
         if let Some(id) = &tab.claude_id {
             let resume = tab.launch.cwd.as_deref().is_some_and(|c| persist::transcript_exists(c, id));
             args.push(if resume { "--resume" } else { "--session-id" }.to_string());
             args.push(id.clone());
+        }
+    }
+    // The SessionStart hook reports the session id after /clear or /resume inside Claude.
+    let mut env = Vec::new();
+    if claude {
+        if args.iter().any(|a| a == "--settings" || a.starts_with("--settings=")) {
+            log_line("own --settings in the tab arguments: no session hook");
+        } else if let Some(exe) = hook_exe() {
+            // First: a bare --resume at the end would take the next argument as its value.
+            args.splice(0..0, ["--settings".to_string(), hook::settings_arg(exe)]);
+            env.push((hook::ENV.to_string(), tab.hook_key.clone()));
         }
     }
     let proxy = Proxy {
@@ -370,12 +505,25 @@ fn start_session(proxy: &EventLoopProxy<UserEvent>, tab: &mut Tab, cols: usize, 
         cell_w,
         cell_h,
         tab.launch.cwd.clone(),
+        env,
     ) {
         Ok(session) => {
             tab.session = Some(session);
             tab.started_at = std::time::SystemTime::now();
             tab.last_output = Instant::now();
             tab.burst_start = Instant::now();
+            if let (true, Some(id), Some(cwd)) = (claude, &tab.claude_id, &tab.launch.cwd) {
+                sync.send(sync::Cmd::Open {
+                    tab: tab.id,
+                    id: id.clone(),
+                    cwd: cwd.clone(),
+                    started: true,
+                    takeover: false,
+                });
+                if sync.enabled() && !matches!(tab.sync, TabSync::Held(_)) {
+                    tab.set_sync(TabSync::Checking);
+                }
+            }
         }
         Err(e) => log_line(&format!("spawn failed: {e}")),
     }
@@ -409,6 +557,7 @@ fn build_rows<'a>(tabs: &'a [Tab], active: usize, rename: Option<&'a (usize, Str
             color: to_linear4(t.accent(), 1.0),
             flash: t.flash_level(),
             editing: rename.filter(|r| r.0 == i).map(|r| (r.1.as_str(), selected)),
+            note: (!t.note.is_empty()).then_some(t.note.as_str()),
         }));
     }
     rows
@@ -425,6 +574,8 @@ struct App {
     state: Option<State>,
     /// The update thread runs once per process.
     update_started: bool,
+    sync: sync::Handle,
+    sync_backlog: Vec<sync::SyncEvent>,
 }
 
 struct State {
@@ -444,6 +595,10 @@ struct State {
     viewer: viewer::Viewer,
     viewer_drag: bool,
     viewer_hover: Option<viewer::ViewerHit>,
+    /// Session the viewer page belongs to; new artifacts it prints update the panel.
+    viewer_owner: Option<u64>,
+    /// When to look for new artifacts in the owner session, after its output settles.
+    artifact_due: Option<Instant>,
     settings_open: bool,
     settings_hover: Option<settings::Hit>,
     quick_hover: bool,
@@ -452,6 +607,16 @@ struct State {
     /// New version found by the update thread: a chip on the title strip.
     update: Option<update::Found>,
     update_hover: bool,
+    sync: sync::Handle,
+    sync_status: sync::Status,
+    /// Last server state per conversation id.
+    remote: std::collections::HashMap<String, sync::Remote>,
+    /// Tab id to show once its download is ready.
+    pending_activate: Option<u64>,
+    /// A sync check failed: the title strip shows "sync offline".
+    sync_alert: bool,
+    sync_hover: bool,
+    sync_form: Option<sync_form::Form>,
     chrome_hover: Option<chrome::Hit>,
     last_strip_click: Instant,
     /// Session list scroll, eased toward the target for smooth wheel steps.
@@ -476,7 +641,9 @@ struct State {
     /// Last screen of the scrolling region (rows above the prompt): row texts and instances.
     prev_rows: Vec<String>,
     prev_instances: Vec<Instance>,
-    /// Scrolling region in px: (top, bottom).
+    /// Rows at the top and at the bottom of that region that do not move with the content, while a move eases.
+    app_fixed: (usize, usize),
+    /// The part of the region that moves, in px: (top, bottom).
     region_px: (f32, f32),
     cursor_icon: CursorIcon,
     accent_from: [f32; 4],
@@ -489,6 +656,10 @@ struct State {
     links: Vec<annotate::Link>,
     /// Horizontal render offset of each visible row (code and user message padding).
     row_shift: Vec<(f32, usize)>,
+    /// Per screen row: (first column after a chip's hidden URL, cells the text moves left).
+    row_pull: Vec<Vec<(usize, usize)>>,
+    /// Per screen row: px the row moves up to space a list under it (negative).
+    row_spread: Vec<f32>,
     link_hover: Option<usize>,
     rename: Option<(usize, String)>,
     /// The whole name is selected: the next key replaces it.
@@ -581,15 +752,28 @@ impl State {
         viewer::Layout::new(w - self.viewer_px(), top, w, h, self.scale(), self.glyphs.cell_h)
     }
 
-    /// Opens `url` in the panel; the terminal narrows to make room.
+    /// Opens `url` in the panel for the active session; the terminal narrows to make room.
+    /// The artifacts already on screen count as seen: only later ones update the panel.
     fn open_viewer(&mut self, url: &str, bg: Rgb) {
+        self.show_viewer(url, (bg.r, bg.g, bg.b));
+        if self.active < self.tabs.len() {
+            self.scan_artifacts(self.active);
+        }
+    }
+
+    fn show_viewer(&mut self, url: &str, bg: (u8, u8, u8)) {
         log_line(&format!("viewer open {url}"));
         let was_open = self.viewer.open;
         self.viewer.open = true;
         let body = self.viewer_layout().body;
-        self.viewer.show(&self.window, &self.proxy, url, body, (bg.r, bg.g, bg.b));
+        self.viewer.show(&self.window, &self.proxy, url, body, bg);
         if self.settings_open {
             self.viewer.cover(true);
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.viewer_url = url.to_string();
+            tab.viewer_open = self.viewer.open;
+            self.viewer_owner = Some(tab.id);
         }
         if !was_open || !self.viewer.open {
             self.relayout();
@@ -597,9 +781,162 @@ impl State {
     }
 
     fn close_viewer(&mut self) {
+        self.save_viewer();
+        if let Some(tab) = self.owner_index().map(|i| &mut self.tabs[i]) {
+            tab.viewer_open = false;
+        }
+        self.viewer_owner = None;
         self.viewer.hide();
         self.viewer_hover = None;
         self.relayout();
+    }
+
+    fn owner_index(&self) -> Option<usize> {
+        self.viewer_owner.and_then(|id| self.tabs.iter().position(|t| t.id == id))
+    }
+
+    /// Keeps the page on screen as the owner session's last page.
+    fn save_viewer(&mut self) {
+        if !self.viewer.open || self.viewer.url.is_empty() {
+            return;
+        }
+        let url = self.viewer.url.clone();
+        if let Some(i) = self.owner_index() {
+            self.tabs[i].viewer_url = url;
+        }
+    }
+
+    /// Lock on: the panel stays for every tab. Lock off: the panel becomes the active session's.
+    fn toggle_viewer_lock(&mut self) {
+        self.viewer.locked = !self.viewer.locked;
+        if !self.viewer.locked {
+            self.save_viewer();
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.viewer_url = self.viewer.url.clone();
+                tab.viewer_open = true;
+                self.viewer_owner = Some(tab.id);
+            }
+            self.scan_artifacts(self.active);
+        }
+        self.mark_dirty();
+    }
+
+    /// Unlocked panel on a tab switch: save the page of the session we leave, show the one of the next.
+    fn switch_viewer(&mut self) {
+        if self.viewer.locked {
+            return;
+        }
+        self.save_viewer();
+        let (url, open) = match self.tabs.get(self.active) {
+            Some(t) => (t.viewer_url.clone(), t.viewer_open),
+            None => return,
+        };
+        if open && !url.is_empty() {
+            if self.viewer.requested != url || !self.viewer.open {
+                self.show_viewer(&url, self.viewer.bg);
+            } else {
+                self.viewer_owner = Some(self.tabs[self.active].id);
+            }
+            // Artifacts printed while the session was in the background.
+            self.artifact_due = Some(Instant::now());
+        } else if self.viewer.open {
+            self.viewer_owner = None;
+            self.viewer.hide();
+            self.viewer_hover = None;
+            self.relayout();
+        }
+    }
+
+    /// Live screen of a session (scrollback excluded), its width, and the cursor cell.
+    fn screen_rows(&self, index: usize) -> Option<(Vec<Vec<annotate::Cell>>, usize, Point)> {
+        let session = self.tabs.get(index)?.session.as_ref()?;
+        let term = session.term.lock();
+        let g = term.grid();
+        let rows = (0..g.screen_lines() as i32)
+            .map(|l| {
+                (0..g.columns())
+                    .map(|c| {
+                        let cell = &g[Point::new(Line(l), Column(c))];
+                        annotate::Cell { c: cell.c, fg: cell.fg, bg: cell.bg }
+                    })
+                    .collect()
+            })
+            .collect();
+        Some((rows, g.columns(), g.cursor.point))
+    }
+
+    /// Ctrl+Home / Ctrl+End while text is in Claude's prompt: the arrow presses that take the caret
+    /// to the start or the end of the text. Extra presses stop at the edge, so the count may run high.
+    fn prompt_jump(&self, end: bool) -> Option<usize> {
+        let (rows, cols, cursor) = self.screen_rows(self.active)?;
+        let (top, bottom) = annotate::input_box(&rows)?;
+        let row = usize::try_from(cursor.line.0).ok().filter(|r| *r > top && *r < bottom)?;
+        // Text cells after the 2-column prompt mark or indent, trailing blanks cut.
+        let len = |r: usize| rows[r].iter().skip(2).rposition(|c| !c.c.is_whitespace() && c.c != '\0').map_or(0, |p| p + 1);
+        if (top + 1..bottom).all(|r| len(r) == 0) {
+            return None;
+        }
+        // "↑ 3 more" on a rule: lines scrolled out of the box.
+        let hidden = |r: usize| {
+            let digits: String = rows[r].iter().map(|c| c.c).filter(|c| c.is_ascii_digit()).collect();
+            digits.parse::<usize>().unwrap_or(0) * cols
+        };
+        let col = cursor.column.0.saturating_sub(2);
+        let n = if end {
+            len(row).saturating_sub(col) + (row + 1..bottom).map(|r| len(r) + 1).sum::<usize>() + hidden(bottom)
+        } else {
+            (top + 1..row).map(|r| len(r) + 1).sum::<usize>() + col + hidden(top)
+        };
+        Some(n.min(20_000))
+    }
+
+    /// Artifact links on the live screen of a session that it did not show before.
+    fn scan_artifacts(&mut self, index: usize) -> Vec<String> {
+        let Some((rows, cols, _)) = self.screen_rows(index) else {
+            return Vec::new();
+        };
+        let input_top = annotate::input_box(&rows).map_or(rows.len(), |(top, _)| top);
+        let links = annotate::links(&rows);
+        let spans = annotate::code_spans(&rows, input_top, &links);
+        let text = |r: &[annotate::Cell]| r.iter().map(|c| if c.c == '\0' { ' ' } else { c.c }).collect::<String>().trim().to_string();
+        let found = links
+            .iter()
+            .chain(spans.iter())
+            .filter(|l| l.row < input_top && viewer::candidate(&l.url))
+            .filter_map(|l| {
+                // A link without a text row above it is cut at the top: its key would change.
+                let above = (0..l.row).rev().map(|r| text(&rows[r])).find(|t| !t.is_empty())?;
+                let lead = text(&rows[l.row][..l.start.min(rows[l.row].len())]);
+                Some((l.url.clone(), format!("{above}\n{lead}")))
+            })
+            .collect();
+        self.tabs[index].artifacts.update(found, cols)
+    }
+
+    /// New artifacts of the owner session load in the panel; the same page printed again reloads it.
+    fn update_viewer(&mut self) {
+        self.artifact_due = None;
+        if !self.viewer.open {
+            return;
+        }
+        if let Some(i) = self.owner_index() {
+            let fresh = self.scan_artifacts(i);
+            if let Some(url) = fresh.iter().rev().find_map(|raw| viewer::viewable(raw)) {
+                if url == self.viewer.requested {
+                    self.viewer.refresh();
+                } else {
+                    log_line(&format!("viewer follows {url}"));
+                    let body = self.viewer_layout().body;
+                    self.viewer.show(&self.window, &self.proxy, &url, body, self.viewer.bg);
+                    self.tabs[i].viewer_url = url;
+                }
+                self.mark_dirty();
+                return;
+            }
+        }
+        if self.viewer.poll_file() {
+            self.mark_dirty();
+        }
     }
 
     fn quick_rect(&self) -> ui::Rect {
@@ -625,6 +962,39 @@ impl State {
 
     fn on_update(&self, x: f32, y: f32) -> bool {
         self.update_rect().is_some_and(|r| ui::inside(r, x, y))
+    }
+
+    /// Sync chip text; true when a click takes the conversation over.
+    fn sync_label(&self) -> Option<(String, bool)> {
+        if let TabSync::Held(holder) = &self.tabs[self.active].sync {
+            return Some((format!("Open on {holder} · take over here"), true));
+        }
+        let offline = matches!(self.sync_status, sync::Status::Offline(_)) || (self.sync_alert && self.sync.enabled());
+        offline.then(|| ("sync offline".to_string(), false))
+    }
+
+    fn sync_rect(&self) -> Option<ui::Rect> {
+        let (label, _) = self.sync_label()?;
+        let right = self.update_rect().unwrap_or(self.quick_rect())[0] - (8.0 * self.scale()).round();
+        Some(quick::update_rect(right, self.chrome().height(), self.scale(), &self.glyphs, &label))
+    }
+
+    fn on_sync_chip(&self, x: f32, y: f32) -> bool {
+        self.sync_rect().is_some_and(|r| ui::inside(r, x, y))
+    }
+
+    /// "Take over here": this PC becomes the one that runs the conversation.
+    fn take_over(&mut self) {
+        let t = &mut self.tabs[self.active];
+        if let (Some(id), Some(cwd)) = (t.claude_id.clone(), t.launch.cwd.clone()) {
+            self.sync.send(sync::Cmd::Open {
+                tab: t.id,
+                id,
+                cwd,
+                started: t.session.is_some(),
+                takeover: true,
+            });
+        }
     }
 
     fn menu_layout(&self, m: &menu::Menu) -> menu::Layout {
@@ -693,7 +1063,8 @@ impl State {
         let mut changed = false;
         for (i, t) in self.tabs.iter_mut().enumerate() {
             let Some(at) = t.pause_at else { continue };
-            if i == active {
+            // A read-only tab freezes even on screen, once Claude has drawn the conversation.
+            if i == active && !matches!(t.sync, TabSync::Held(_)) {
                 t.pause_at = None;
                 continue;
             }
@@ -810,7 +1181,13 @@ impl State {
     fn cell_at(&self, pos: PhysicalPosition<f64>) -> (usize, usize) {
         let (ox, oy) = self.origin();
         let col = ((pos.x as f32 - ox) / self.glyphs.cell_w).max(0.0) as usize;
-        let row = ((pos.y as f32 - oy) / self.glyphs.cell_h).max(0.0) as usize;
+        let y = pos.y as f32 - oy;
+        let ch = self.glyphs.cell_h;
+        // Rows moved up to space a list: the row whose drawn band holds the pixel.
+        let row = match self.row_spread.iter().enumerate().find(|&(r, dy)| y < (r + 1) as f32 * ch + dy) {
+            Some((r, _)) if self.row_spread.iter().any(|d| *d != 0.0) => r,
+            _ => (y / ch).max(0.0) as usize,
+        };
         (col.min(self.cols - 1), row.min(self.rows - 1))
     }
 
@@ -837,6 +1214,7 @@ impl State {
         } else {
             raw
         };
+        let col = self.row_pull.get(row).map_or(col, |p| unpull(p, col));
         self.links.iter().position(|l| l.row == row && col >= l.start && col < l.end)
     }
 
@@ -864,7 +1242,7 @@ impl State {
             self.free_color(),
         );
         tab.claude_id = claude_id;
-        start_session(&self.proxy, &mut tab, self.cols, self.rows, self.glyphs.cell_w, self.glyphs.cell_h);
+        start_session(&self.proxy, &self.sync, &mut tab, self.cols, self.rows, self.glyphs.cell_w, self.glyphs.cell_h);
         if tab.session.is_some() {
             self.tabs.push(tab);
             self.activate(self.tabs.len() - 1);
@@ -874,6 +1252,7 @@ impl State {
 
     /// Saves every session for the next launch. Resolves the conversation id of sessions opened with the picker.
     fn persist(&mut self) {
+        self.apply_hooks();
         let claimed: Vec<String> = self.tabs.iter().filter_map(|t| t.claude_id.clone()).collect();
         for t in &mut self.tabs {
             if t.claude_id.is_none() && t.session.is_some() && persist::is_claude(&t.launch.program) {
@@ -899,19 +1278,32 @@ impl State {
             })
             .collect();
         persist::save(&saved, self.active);
+        // The sync thread maps the local folders back to the original ones.
+        if self.sync.enabled() {
+            self.sync.send(sync::Cmd::Tabs(persist::encode(&saved, self.active)));
+        }
     }
 
     fn activate(&mut self, index: usize) {
+        self.activate_with(index, true);
+    }
+
+    /// `gate`: a tab behind the server waits for its download before it starts.
+    fn activate_with(&mut self, index: usize, gate: bool) {
         if index >= self.tabs.len() {
+            return;
+        }
+        if gate && self.tabs[index].session.is_none() && self.sync_gate(index) {
             return;
         }
         self.scroll_frac = 0.0;
         self.app_frac = 0.0;
+        self.app_fixed = (0, 0);
         self.app_old.clear();
         self.prev_rows.clear();
         if self.tabs[index].session.is_none() {
             let (cols, rows, cw, ch) = (self.cols, self.rows, self.glyphs.cell_w, self.glyphs.cell_h);
-            start_session(&self.proxy, &mut self.tabs[index], cols, rows, cw, ch);
+            start_session(&self.proxy, &self.sync, &mut self.tabs[index], cols, rows, cw, ch);
             if self.tabs[index].session.is_none() {
                 return;
             }
@@ -928,6 +1320,10 @@ impl State {
         tab.bell = false;
         tab.pause_at = None;
         tab.set_paused(false);
+        if matches!(tab.sync, TabSync::Held(_)) && !tab.paused {
+            tab.pause_at = Some(Instant::now() + PAUSE_DELAY);
+        }
+        self.switch_viewer();
         self.refresh_title();
         self.snap_cursor = true;
         self.mark_dirty();
@@ -938,7 +1334,14 @@ impl State {
             return !self.tabs.is_empty();
         }
         // A frozen child cannot handle the console close event: thaw it first.
-        self.tabs[index].set_paused(false);
+        self.tabs[index].thaw();
+        if let Some(id) = self.tabs[index].claude_id.clone() {
+            let delete = !matches!(self.tabs[index].sync, TabSync::Held(_));
+            self.sync.send(sync::Cmd::Close { id, delete });
+        }
+        if self.pending_activate == Some(self.tabs[index].id) {
+            self.pending_activate = None;
+        }
         self.tabs.remove(index);
         self.menu = None;
         self.rename = None;
@@ -951,10 +1354,342 @@ impl State {
         }
         let active = self.active;
         // Force the switch: the old active index may now point to another session.
+        // No sync gate here: the active tab must start (C1 then checks it).
         self.active = usize::MAX;
-        self.activate(active);
+        self.activate_with(active, false);
         self.persist();
         true
+    }
+
+    /// Follows the session id each Claude tab reports from its SessionStart hook (/clear, /resume).
+    /// The sync forgets the old conversation and opens the new one. Returns true when an id changed.
+    fn apply_hooks(&mut self) -> bool {
+        let Some(dir) = hook::dir() else { return false };
+        let answers = hook::take(&dir);
+        if answers.is_empty() {
+            return false;
+        }
+        let changes = hook::changes(self.tabs.iter().map(|t| (t.hook_key.as_str(), t.claude_id.as_deref())), &answers);
+        for (i, id) in &changes {
+            let t = &mut self.tabs[*i];
+            log_line(&format!("session hook: tab {} now {id}", t.id));
+            let old = t.claude_id.replace(id.clone());
+            t.launch.args.retain(|a| a != "--resume");
+            if let Some(old) = old {
+                self.sync.send(sync::Cmd::Close { id: old, delete: true });
+            }
+            if let (true, Some(cwd)) = (t.session.is_some(), t.launch.cwd.clone()) {
+                self.sync.send(sync::Cmd::Open {
+                    tab: t.id,
+                    id: id.clone(),
+                    cwd,
+                    started: true,
+                    takeover: false,
+                });
+                if self.sync.enabled() && !matches!(t.sync, TabSync::Held(_)) {
+                    t.set_sync(TabSync::Checking);
+                }
+            }
+        }
+        !changes.is_empty()
+    }
+
+    /// C2: a not-started Claude tab behind the server, held elsewhere, or without its transcript
+    /// waits for the download. Returns true when the activation waits.
+    fn sync_gate(&mut self, i: usize) -> bool {
+        let t = &self.tabs[i];
+        if !self.sync.enabled() || t.gate_done || !persist::is_claude(&t.launch.program) {
+            return false;
+        }
+        let Some(id) = t.claude_id.clone() else { return false };
+        if matches!(t.sync, TabSync::Downloading(_)) {
+            self.pending_activate = Some(t.id);
+            return true;
+        }
+        // A folder of another PC that does not exist here: ask once for the local one.
+        if let Some(cwd) = t.launch.cwd.as_deref().filter(|c| !c.is_dir()) {
+            let remote = t.sync_cwd.clone().unwrap_or_else(|| cwd.to_string_lossy().to_string());
+            let Some(dir) = pick_folder(&self.window, None) else { return true };
+            self.sync.send(sync::Cmd::Folder {
+                remote: remote.clone(),
+                local: dir.clone(),
+            });
+            for t in &mut self.tabs {
+                let missing = t.launch.cwd.as_deref().filter(|c| !c.is_dir());
+                let same = |c: &std::path::Path| t.sync_cwd.as_deref() == Some(remote.as_str()) || c.to_string_lossy() == remote;
+                if missing.is_some_and(same) {
+                    t.launch.cwd = Some(dir.clone());
+                }
+            }
+            self.persist();
+        }
+        let t = &self.tabs[i];
+        let Some(cwd) = t.launch.cwd.clone() else { return false };
+        let known = self.remote.get(&id).is_some_and(|r| r.behind || r.holder.is_some());
+        if !known && !(t.from_remote && !persist::transcript_exists(&cwd, &id)) {
+            return false;
+        }
+        self.sync.send(sync::Cmd::Open {
+            tab: t.id,
+            id,
+            cwd,
+            started: false,
+            takeover: false,
+        });
+        self.pending_activate = Some(t.id);
+        self.tabs[i].set_sync(TabSync::Downloading(0));
+        self.mark_dirty();
+        true
+    }
+
+    /// Kills the session, installs the downloaded transcript and starts Claude again, in one call:
+    /// the active tab is never left without a session (C3). The new tab id ignores the old exit (C4).
+    fn restart_session(&mut self, i: usize) -> bool {
+        let old = self.tabs[i].id;
+        let new = self.next_id;
+        self.next_id += 1;
+        let tab = &mut self.tabs[i];
+        tab.thaw();
+        tab.session = None;
+        tab.id = new;
+        tab.pause_at = None;
+        if self.viewer_owner == Some(old) {
+            self.viewer_owner = Some(new);
+        }
+        if self.pending_activate == Some(old) {
+            self.pending_activate = Some(new);
+        }
+        let (cols, rows, cw, ch) = (self.cols, self.rows, self.glyphs.cell_w, self.glyphs.cell_h);
+        start_session(&self.proxy, &self.sync, &mut self.tabs[i], cols, rows, cw, ch);
+        if self.tabs[i].session.is_none() {
+            return self.close_tab(i);
+        }
+        self.snap_cursor = true;
+        self.mark_dirty();
+        true
+    }
+
+    /// Read-only tab: freezes once Claude has drawn the conversation.
+    fn hold(&mut self, i: usize, holder: String) {
+        let t = &mut self.tabs[i];
+        t.set_sync(TabSync::Held(holder));
+        if t.session.is_some() {
+            t.pause_at = Some(Instant::now() + PAUSE_DELAY);
+        }
+    }
+
+    /// Handles one sync event. Returns false when the last tab closed.
+    fn on_sync(&mut self, e: sync::SyncEvent) -> bool {
+        use sync::{SyncEvent as E, Verdict as V};
+        match e {
+            E::Status(s) => {
+                let signed_out = s == sync::Status::SignedOut;
+                if matches!(s, sync::Status::Online(_)) {
+                    self.sync_alert = false;
+                }
+                self.sync_status = s;
+                if signed_out {
+                    self.remote.clear();
+                    self.pending_activate = None;
+                    for t in &mut self.tabs {
+                        t.set_sync(TabSync::Off);
+                        t.gate_done = false;
+                    }
+                }
+            }
+            E::State(list) => self.remote = list.into_iter().map(|r| (r.id.clone(), r)).collect(),
+            E::Verdict { tab, v } => {
+                let Some(i) = self.tabs.iter().position(|t| t.id == tab) else { return true };
+                let pending = self.pending_activate == Some(tab);
+                if pending {
+                    self.pending_activate = None;
+                }
+                let t = &mut self.tabs[i];
+                t.gate_done = true;
+                if let Some(r) = t.claude_id.as_ref().and_then(|id| self.remote.get_mut(id)) {
+                    r.behind = false;
+                }
+                match v {
+                    V::Ready { restart } => {
+                        t.set_sync(TabSync::Live);
+                        if let Some(r) = t.claude_id.as_ref().and_then(|id| self.remote.get_mut(id)) {
+                            r.holder = None;
+                        }
+                        self.sync_alert = false;
+                        if restart {
+                            return self.restart_session(i);
+                        }
+                        let t = &mut self.tabs[i];
+                        t.pause_at = None;
+                        if !t.mark.parks() {
+                            t.set_paused(false);
+                        }
+                        if pending {
+                            self.activate(i);
+                        }
+                    }
+                    V::Stale => {
+                        t.set_paused(true);
+                        t.set_sync(TabSync::Downloading(0));
+                    }
+                    V::Held { holder, restart } => {
+                        let mut i = i;
+                        if restart {
+                            let new = self.next_id;
+                            if !self.restart_session(i) {
+                                return false;
+                            }
+                            match self.tabs.iter().position(|t| t.id == new) {
+                                Some(j) => i = j,
+                                None => return true,
+                            }
+                        }
+                        self.hold(i, holder);
+                        if pending {
+                            self.activate(i);
+                        }
+                    }
+                    V::Offline => {
+                        self.sync_alert = true;
+                        // A read-only tab stays read-only: the other PC may still run it.
+                        if !matches!(t.sync, TabSync::Held(_)) {
+                            t.set_sync(TabSync::Off);
+                            if t.session.is_some() && !t.mark.parks() {
+                                t.set_paused(false);
+                            }
+                        }
+                        if pending {
+                            let local = t
+                                .claude_id
+                                .as_deref()
+                                .zip(t.launch.cwd.as_deref())
+                                .is_some_and(|(id, cwd)| persist::transcript_exists(cwd, id));
+                            if local {
+                                self.activate(i);
+                            } else {
+                                self.tabs[i].gate_done = false;
+                            }
+                        }
+                    }
+                }
+            }
+            E::Progress { tab, pct } => {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab && matches!(t.sync, TabSync::Downloading(_))) {
+                    t.set_sync(TabSync::Downloading(pct));
+                }
+            }
+            E::Lost { id, holder } => {
+                if let Some(i) = self.tabs.iter().position(|t| t.claude_id.as_deref() == Some(id.as_str())) {
+                    self.tabs[i].set_paused(true);
+                    self.tabs[i].set_sync(TabSync::Held(holder));
+                }
+            }
+            E::Tabs { list, removed } => self.merge_tabs(list, removed),
+            E::Fork { from, id } => {
+                if let Some(src) = self.tabs.iter().find(|t| t.claude_id.as_deref() == Some(from.as_str())) {
+                    let name = format!("{} (fork)", src.display_name());
+                    let launch = Launch {
+                        program: src.launch.program.clone(),
+                        args: Vec::new(),
+                        cwd: src.launch.cwd.clone(),
+                    };
+                    let mut t = Tab::new(self.next_id, launch, self.free_color());
+                    self.next_id += 1;
+                    t.claude_id = Some(id);
+                    t.name = Some(name);
+                    self.tabs.push(t);
+                    self.persist();
+                }
+            }
+            E::Hooks => {
+                if self.apply_hooks() {
+                    self.persist();
+                }
+            }
+            E::LoginDone(r) => match r {
+                Ok(()) => {
+                    self.sync_form = None;
+                    self.persist();
+                }
+                Err(msg) => {
+                    if let Some(f) = &self.sync_form {
+                        f.error(&msg);
+                    }
+                }
+            },
+        }
+        self.mark_dirty();
+        true
+    }
+
+    /// Shared list from another PC: adds its unknown tabs (not started), removes the closed ones
+    /// that never started here. Started tabs stay.
+    fn merge_tabs(&mut self, list: Vec<persist::Saved>, removed: Vec<String>) {
+        for s in list {
+            let Some(id) = s.claude_id else { continue };
+            // Known tab: the last list wins for the name and the mark, so both PCs agree.
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.claude_id.as_deref() == Some(id.as_str())) {
+                t.name = s.name;
+                t.mark = s.mark;
+                continue;
+            }
+            let sync_cwd = s.cwd.as_ref().map(|c| c.to_string_lossy().to_string());
+            let launch = Launch {
+                program: s.program,
+                args: Vec::new(),
+                cwd: s.cwd,
+            };
+            let mut t = Tab::new(self.next_id, launch, s.color % TAB_COLORS.len());
+            self.next_id += 1;
+            t.claude_id = Some(id);
+            t.name = s.name;
+            if let Some(title) = s.title {
+                t.title = clean_title(&title);
+            }
+            t.mark = s.mark;
+            t.from_remote = true;
+            t.sync_cwd = sync_cwd;
+            self.tabs.push(t);
+        }
+        for id in removed {
+            let Some(i) = self
+                .tabs
+                .iter()
+                .position(|t| t.claude_id.as_deref() == Some(id.as_str()) && t.session.is_none())
+            else {
+                continue;
+            };
+            if i == self.active {
+                continue;
+            }
+            if self.pending_activate == Some(self.tabs[i].id) {
+                self.pending_activate = None;
+            }
+            self.sync.send(sync::Cmd::Close { id, delete: false });
+            self.tabs.remove(i);
+            if self.active > i {
+                self.active -= 1;
+            }
+            self.menu = None;
+            self.rename = None;
+        }
+        self.persist();
+    }
+
+    fn open_sync_form(&mut self, theme: &Theme) {
+        if self.sync_form.is_some() {
+            return;
+        }
+        let (w, h) = self.renderer.size();
+        let r = sync_form::rect(w, h, self.scale());
+        let css = |c: Rgb| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b);
+        let accent = self.tabs[self.active].accent();
+        let colors = sync_form::Colors {
+            bg: css(theme.colors[theme::BACKGROUND]),
+            fg: css(theme.colors[theme::FOREGROUND]),
+            accent: css(accent),
+        };
+        self.sync_form = sync_form::Form::open(&self.window, &self.proxy, r, &colors);
     }
 
     fn relayout(&mut self) {
@@ -969,6 +1704,10 @@ impl State {
         }
         if self.viewer.open {
             self.viewer.set_bounds(self.viewer_layout().body);
+        }
+        if let Some(form) = &self.sync_form {
+            let (w, h) = self.renderer.size();
+            form.set_bounds(sync_form::rect(w, h, self.scale()));
         }
         self.snap_cursor = true;
         self.mark_dirty();
@@ -1182,16 +1921,38 @@ impl State {
         let suggest = input.and_then(|(top, _)| annotate::suggestions(&grid, top));
         let agents = input.map_or(Vec::new(), |(_, bottom)| annotate::agent_rows(&grid, bottom + 1));
         let input_top = suggest.as_ref().map(|sg| sg.first).or(input.map(|(t, _)| t)).unwrap_or(grid.len());
+        // Blocks that reach this row, or the first row, go on past the screen.
+        let cut_end = input_top.min(n);
+        let menus = choices::menus(&grid);
+        // Lists at the bottom (menu options, agents) get air between their items: the rows above move up.
+        let mut spread = vec![0.0f32; n];
+        let gap = (ch * LIST_GAP).round();
+        for menu in &menus {
+            let items: Vec<(usize, usize)> = menu.items.iter().map(|it| (it.row, it.last)).collect();
+            spread_rows(&mut spread, &items, gap, 2.0 * ch);
+        }
+        let agent_items: Vec<(usize, usize)> = agents.iter().map(|a| (a.row, a.row)).collect();
+        spread_rows(&mut spread, &agent_items, gap, 2.0 * ch);
         let spans = annotate::code_spans(&grid, input_top, &links);
         links.extend(spans);
         let hover_url = self.link_hover.and_then(|h| self.links.get(h)).map(|l| l.url.clone());
         // An artifact chip is as wide as its label; the rest of the URL is hidden and not clickable.
         let mut hidden: Vec<(usize, usize, usize)> = Vec::new();
+        // (first column after the URL, cells) per row: the text after a chip moves left over the hidden part.
+        let mut pull: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
         for l in links.iter_mut().filter(|l| l.artifact) {
             let label_cells = annotate::artifact_label(&l.url).chars().count() + 3;
             hidden.push((l.row, l.start, l.end));
-            l.end = (l.start + label_cells).min(l.end);
+            let end = (l.start + label_cells).min(l.end);
+            if end < l.end {
+                pull[l.row].push((l.end, l.end - end));
+            }
+            l.end = end;
         }
+        for p in &mut pull {
+            p.sort_unstable();
+        }
+        let pull_px = |row: usize, col: usize| pulled(&pull[row], col) as f32 * cw;
         let mut in_code = vec![false; n];
         let fg_default = to_linear4(theme.colors[theme::FOREGROUND], 1.0);
         // Rows drawn shifted right: code gets a tab of inner padding, user messages one cell.
@@ -1202,6 +1963,32 @@ impl State {
             r.and_then(|r| grid.get(r))
                 .is_none_or(|row| row.iter().all(|c| c.c.is_whitespace() || c.c == '\0'))
         };
+        // The output of a result elbow: the indented rows under it. Returns (next elbow of the same tool, last row).
+        let elbow_scan = |row: usize, col: usize| -> (Option<usize>, usize) {
+            let blank = |c: &annotate::Cell| c.c.is_whitespace() || c.c == '\0';
+            for r in row + 1..cut_end {
+                let line = &grid[r];
+                if line.get(col).is_some_and(|c| c.c == '⎿') && line[..col].iter().all(blank) {
+                    return (Some(r), r - 1);
+                }
+                if !line.iter().take(col + 1).all(blank) {
+                    return (None, r - 1);
+                }
+            }
+            (None, cut_end.saturating_sub(1))
+        };
+        // (elbow row, next elbow row, last output row): a trunk runs down from the elbow along its output.
+        let trunks: Vec<(usize, Option<usize>, usize)> = (0..cut_end)
+            .filter_map(|r| {
+                let col = grid[r].iter().position(|c| !(c.c.is_whitespace() || c.c == '\0'))?;
+                (grid[r][col].c == '⎿').then(|| {
+                    let (next, last) = elbow_scan(r, col);
+                    (r, next, last)
+                })
+            })
+            .collect();
+        // (elbow row, px): the trunk of an elbow without a next one stops at the bottom of its last block.
+        let mut trunk_end: Vec<(usize, f32)> = Vec::new();
         for b in &blocks {
             in_code[b.first..=b.last].fill(true);
             shift[b.first..=b.last].fill((CODE_INDENT * cw, b.col));
@@ -1209,19 +1996,36 @@ impl State {
             // the frame stops short of the right edge.
             let x0 = ox + (b.col as f32 - 0.5).max(0.25) * cw;
             let x1 = frame_right;
-            let pad = |r: Option<usize>| (ch * if blank(r) { 0.35 } else { 0.1 }).round();
-            let y0 = oy + b.first as f32 * ch - pad(b.first.checked_sub(1));
-            let y1 = oy + (b.last + 1) as f32 * ch + pad(Some(b.last + 1));
-            self.term_instances.push(ui::rounded(
+            // A block cut by the screen edge goes on past it: a square, flush edge there, which a
+            // scroll moves without a corner that jumps.
+            let (cut_top, cut_bottom) = (b.first == 0, b.last + 1 >= cut_end);
+            let pad = |r: Option<usize>, cut: bool| if cut { 0.0 } else { (ch * if blank(r) { 0.35 } else { 0.1 }).round() };
+            let y0 = oy + b.first as f32 * ch + spread[b.first] - pad(b.first.checked_sub(1), cut_top);
+            let y1 = oy + (b.last + 1) as f32 * ch + spread[b.last] + pad(Some(b.last + 1), cut_bottom);
+            self.term_instances.push(ui::rounded_cut(
                 [x0, y0, x1 - x0, y1 - y0],
                 (6.0 * s).round(),
                 ui::alpha(fg_default, 0.045),
+                cut_top,
+                cut_bottom,
             ));
             let bar = (2.5 * s).round().max(2.0);
-            self.term_instances.push(ui::rounded(
-                [x0, y0 + (4.0 * s).round(), bar, y1 - y0 - (8.0 * s).round()],
+            let inset = |cut: bool| if cut { 0.0 } else { (4.0 * s).round() };
+            // The trunk of the tool's elbows runs along the block: it is the block's line.
+            let under = trunks.iter().find(|&&(a, next, last)| a < b.first && next.map_or(b.last <= last, |z| b.last < z));
+            if let Some(&(a, next, _)) = under {
+                if next.is_none() {
+                    trunk_end.retain(|t| t.0 != a);
+                    trunk_end.push((a, y1 - inset(cut_bottom)));
+                }
+                continue;
+            }
+            self.term_instances.push(ui::rounded_cut(
+                [x0, y0 + inset(cut_top), bar, y1 - y0 - inset(cut_top) - inset(cut_bottom)],
                 bar * 0.5,
                 to_linear4(accent, 0.55),
+                cut_top,
+                cut_bottom,
             ));
         }
         // User messages: a soft card in the session color replaces Claude's flat gray bar.
@@ -1231,37 +2035,38 @@ impl State {
             user_bg[u.first..=u.last].fill(Some(u.bg));
             shift[u.first..=u.last].fill(((MESSAGE_INDENT * cw).round(), 0));
             // Soft card in the session color, seamless with the backdrop; generous padding around the text.
-            let pad = |r: Option<usize>| (ch * if blank(r) { 0.35 } else { 0.1 }).round();
-            let top = pad(u.first.checked_sub(1));
-            let bottom = pad(Some(u.last + 1));
+            let (cut_top, cut_bottom) = (u.first == 0, u.last + 1 >= cut_end);
+            let pad = |r: Option<usize>, cut: bool| if cut { 0.0 } else { (ch * if blank(r) { 0.35 } else { 0.1 }).round() };
+            let top = pad(u.first.checked_sub(1), cut_top);
+            let bottom = pad(Some(u.last + 1), cut_bottom);
             let card = [
                 ox - (4.0 * s).round(),
-                oy + u.first as f32 * ch - top,
+                oy + u.first as f32 * ch + spread[u.first] - top,
                 (self.cols as f32 + RESERVE_COLS) * cw + (4.0 * s).round(),
-                (u.last - u.first + 1) as f32 * ch + top + bottom,
+                (u.last - u.first + 1) as f32 * ch + spread[u.last] - spread[u.first] + top + bottom,
             ];
             self.term_instances
-                .push(ui::rounded(card, (8.0 * s).round(), to_linear4(accent, 0.09)));
+                .push(ui::rounded_cut(card, (8.0 * s).round(), to_linear4(accent, 0.09), cut_top, cut_bottom));
             let bar = (2.5 * s).round().max(2.0);
-            self.term_instances.push(ui::rounded(
-                [
-                    card[0] + (9.0 * s).round(),
-                    card[1] + (6.0 * s).round(),
-                    bar,
-                    card[3] - (12.0 * s).round(),
-                ],
+            let (it, ib) = (if cut_top { 0.0 } else { (6.0 * s).round() }, if cut_bottom { 0.0 } else { (6.0 * s).round() });
+            self.term_instances.push(ui::rounded_cut(
+                [card[0] + (9.0 * s).round(), card[1] + it, bar, card[3] - it - ib],
                 bar * 0.5,
                 to_linear4(accent, 0.85),
+                cut_top,
+                cut_bottom,
             ));
         }
         // Claude's prompt: a soft card in the session color replaces the two rules.
         // The mode line under it becomes compact chips on the row above the prompt.
         // Skipped when other text follows the mode line, except the agent list.
         // Per-row vertical offset and visibility: popups pack and move rows.
-        let mut row_dy = vec![0.0f32; n];
+        let mut row_dy = spread.clone();
         let mut row_hidden = vec![false; n];
         let mut moved: Option<usize> = None;
         let notice = input.and_then(|(top, _)| annotate::notice(&grid, top));
+        // Claude's "Jump to bottom" pill goes: Ctrl+End does the same.
+        let pill = annotate::jump_pill(&grid, cut_end);
         // Claude's usage notice goes; its numbers feed a chip of the mode bar.
         let notice = notice.filter(|n| {
             let text: String = grid[n.row][n.start..].iter().map(|c| if c.c == '\0' { ' ' } else { c.c }).collect();
@@ -1287,7 +2092,7 @@ impl State {
             if !bar.is_empty() {
                 moved = Some(mode);
             }
-            let y0 = oy + (top + 1) as f32 * ch;
+            let y0 = oy + (top + 1) as f32 * ch + spread[top];
             let (_, win_h) = self.renderer.size();
             let radius = (10.0 * s).round();
             let card = [ox - (10.0 * s).round(), y0, (self.cols as f32 + RESERVE_COLS) * cw + (20.0 * s).round(), win_h - y0 + radius];
@@ -1304,7 +2109,7 @@ impl State {
             }
             if !bar.is_empty() {
                 // The bar sits right above the card, level with the notice.
-                let y = oy + top as f32 * ch - (0.3 * ch).round();
+                let y = oy + top as f32 * ch + spread[top] - (0.3 * ch).round();
                 if let Some(n) = &notice {
                     row_dy[n.row] = y - (oy + n.row as f32 * ch);
                 }
@@ -1316,30 +2121,39 @@ impl State {
                     Some(n) => ox + n.start as f32 * cw + shift[n.row].0 - (14.0 * s).round(),
                     None => ox + self.cols as f32 * cw,
                 };
-                // (text, color, background alpha, text alpha, style), left to right; the usage chip follows the mode.
-                let mut chips: Vec<(String, Rgb, f32, f32, u8)> = Vec::new();
+                // (text, text color, background, style, status dot), left to right; the usage chip follows the mode.
+                // The mode takes the session color; the other chips stay neutral, a dot flags a high usage.
+                let mut chips: Vec<(String, [f32; 4], [f32; 4], u8, Option<[f32; 4]>)> = Vec::new();
                 for p in bar.iter().filter(|p| p.kind != annotate::PartKind::Hint) {
                     if p.kind == annotate::PartKind::Mode {
-                        chips.push((p.text.clone(), resolve(theme, colors, p.fg, Flags::empty()), 0.18, 1.0, STYLE_BOLD));
+                        let tone = mix(accent, theme.colors[theme::FOREGROUND], 0.3);
+                        chips.push((p.text.clone(), to_linear4(tone, 1.0), to_linear4(accent, 0.13), STYLE_BOLD, None));
                         let usage = self.usage.as_ref().filter(|_| self.show_usage);
                         if let Some((u, label)) = usage.and_then(|u| u.label().map(|l| (u, l))) {
-                            let color = match u.peak() {
-                                90.. => theme.colors[NamedColor::Red as usize],
-                                75.. => theme.colors[NamedColor::Yellow as usize],
-                                _ => theme.colors[theme::FOREGROUND],
+                            let dot = match u.peak() {
+                                90.. => Some(to_linear4(theme.colors[NamedColor::Red as usize], 1.0)),
+                                75.. => Some(to_linear4(theme.colors[NamedColor::Yellow as usize], 1.0)),
+                                _ => None,
                             };
-                            chips.push((label, color, 0.12, 0.95, 0));
+                            chips.push((label, ui::alpha(fg_default, 0.62), ui::alpha(fg_default, 0.05), 0, dot));
                         }
                     } else {
-                        chips.push((p.text.clone(), theme.colors[theme::FOREGROUND], 0.08, 0.85, 0));
+                        chips.push((p.text.clone(), ui::alpha(fg_default, 0.7), ui::alpha(fg_default, 0.05), 0, None));
                     }
                 }
-                for (text, color, bg_a, fg_a, style) in chips.iter().rev() {
+                let dot_d = (ch * 0.32).round();
+                let corner = (5.0 * s).round();
+                for (text, fg, bg, style, dot) in chips.iter().rev() {
                     let w = ui::styled_width(&self.glyphs, text, *style);
-                    let chip = [right - w - 2.0 * pad, chip_y, w + 2.0 * pad, chip_h];
-                    self.term_instances.push(ui::rounded(chip, (chip_h * 0.5).round(), to_linear4(*color, *bg_a)));
-                    ui::text(&mut overlay, &mut self.glyphs, chip[0] + pad, y, text, to_linear4(*color, *fg_a), w + cw, *style);
-                    right = chip[0] - (4.0 * s).round();
+                    let lead = if dot.is_some() { dot_d + (6.0 * s).round() } else { 0.0 };
+                    let chip = [right - w - lead - 2.0 * pad, chip_y, w + lead + 2.0 * pad, chip_h];
+                    self.term_instances.push(ui::rounded(chip, corner, *bg));
+                    if let Some(c) = dot {
+                        let d = [chip[0] + pad, chip_y + ((chip_h - dot_d) * 0.5).round(), dot_d, dot_d];
+                        self.term_instances.push(ui::rounded(d, dot_d * 0.5, *c));
+                    }
+                    ui::text(&mut overlay, &mut self.glyphs, chip[0] + pad + lead, y, text, *fg, w + cw, *style);
+                    right = chip[0] - (5.0 * s).round();
                 }
                 // Key hints: quiet text from the left.
                 let mut x = ox + (MESSAGE_INDENT * cw).round();
@@ -1370,7 +2184,7 @@ impl State {
             let base = (sg.last + 1).saturating_sub(sg.items.len() + raise);
             for (k, &r) in sg.items.iter().enumerate() {
                 row_hidden[r] = false;
-                row_dy[r] = (base + k) as f32 * ch - r as f32 * ch;
+                row_dy[r] = spread[r] + (base + k) as f32 * ch - r as f32 * ch;
                 let next = sg.items.get(k + 1).copied().unwrap_or(sg.last + 1);
                 if next > r + 1 {
                     if let Some((_, end)) = annotate::text_span(&grid[r]) {
@@ -1379,7 +2193,7 @@ impl State {
                 }
             }
             let pad = (ch * 0.4).round();
-            let r = [card_x, oy + base as f32 * ch - pad, card_w, sg.items.len() as f32 * ch + 2.0 * pad];
+            let r = [card_x, oy + base as f32 * ch + spread[sg.first] - pad, card_w, sg.items.len() as f32 * ch + 2.0 * pad];
             let ring = s.max(1.0).round();
             let radius = (10.0 * s).round();
             self.term_instances.push(ui::rounded([r[0] - ring, r[1] - ring, r[2] + 2.0 * ring, r[3] + 2.0 * ring], radius + ring, ui::alpha(fg_default, 0.12)));
@@ -1398,16 +2212,20 @@ impl State {
             }
             let pad = (ch * 0.3).round();
             let x0 = ox + (a0.dot as f32 - 1.0) * cw + indent;
-            let r = [x0, oy + a0.row as f32 * ch - pad - lift, card_x + card_w - (12.0 * s).round() - x0, (a1.row - a0.row + 1) as f32 * ch + 2.0 * pad];
+            let r = [
+                x0,
+                oy + a0.row as f32 * ch + spread[a0.row] - pad - lift,
+                card_x + card_w - (12.0 * s).round() - x0,
+                (a1.row - a0.row + 1) as f32 * ch + spread[a1.row] - spread[a0.row] + 2.0 * pad,
+            ];
             self.term_instances.push(ui::rounded(r, (8.0 * s).round(), ui::alpha(fg_default, 0.04)));
             for a in agents.iter().filter(|a| a.current) {
                 let inset = (4.0 * s).round();
-                let pill = [r[0] + inset, oy + a.row as f32 * ch - lift, r[2] - 2.0 * inset, ch];
+                let pill = [r[0] + inset, oy + a.row as f32 * ch + spread[a.row] - lift, r[2] - 2.0 * inset, ch];
                 self.term_instances.push(ui::rounded(pill, (5.0 * s).round(), to_linear4(accent, 0.12)));
             }
         }
         // Selection menus: a soft card, the selected option on a pill, numbers in badges, drawn checkboxes.
-        let menus = choices::menus(&grid);
         let mut menu_at: Vec<Option<(usize, usize)>> = vec![None; n];
         for (m, menu) in menus.iter().enumerate() {
             for (k, it) in menu.items.iter().enumerate() {
@@ -1423,7 +2241,7 @@ impl State {
             let x0 = (cell_x(menu.first, menu.marker) - (0.5 * cw).round()).max(card_x);
             // A framed preview right of the options stays outside the card.
             let x1 = menu.right.map_or(frame_right, |c| cell_x(menu.first, c) - cw);
-            let card = [x0, row_y(menu.first) - pad, x1 - x0, (menu.last - menu.first + 1) as f32 * ch + 2.0 * pad];
+            let card = [x0, row_y(menu.first) - pad, x1 - x0, row_y(menu.last) + ch - row_y(menu.first) + 2.0 * pad];
             self.term_instances.push(ui::rounded(card, (8.0 * s).round(), ui::alpha(fg_default, 0.04)));
             let sel = &menu.items[menu.selected];
             let inset = (4.0 * s).round();
@@ -1520,7 +2338,7 @@ impl State {
                 let (top, bottom) = (pad(q.first.checked_sub(1)), pad(Some(q.row + 1)));
                 let card = [
                     ox - (4.0 * s).round(),
-                    oy + q.first as f32 * ch - top,
+                    oy + q.first as f32 * ch + spread[q.first] - top,
                     (self.cols as f32 + RESERVE_COLS) * cw + (4.0 * s).round(),
                     (q.row - q.first + 1) as f32 * ch + top + bottom,
                 ];
@@ -1620,10 +2438,10 @@ impl State {
             }
             let (dx, from) = shift[row];
             // The mode line is drawn as the bar of the prompt card.
-            if moved == Some(row) || row_hidden[row] || notice.as_ref().is_some_and(|n| n.row == row && n.hide.is_some_and(|(a, b)| col >= a && col <= b)) {
+            if moved == Some(row) || row_hidden[row] || pill.is_some_and(|(r, a, b)| r == row && col >= a && col < b) || notice.as_ref().is_some_and(|n| n.row == row && n.hide.is_some_and(|(a, b)| col >= a && col <= b)) {
                 continue;
             }
-            let x = ox + col as f32 * cw + if col >= from { dx } else { 0.0 };
+            let x = ox + col as f32 * cw + if col >= from { dx } else { 0.0 } - pull_px(row, col);
             let y = oy + row as f32 * ch + prompt_dy(row) + row_dy[row] - if agents.iter().any(|a| a.row == row) { lift } else { 0.0 };
             let mut fg = resolve(theme, colors, v.fg, flags);
             if in_code[row] {
@@ -1761,7 +2579,24 @@ impl State {
             if block_cursor && row as i32 == crow && col == cursor_col {
                 fg = default_bg;
             }
-            if let Some(a) = boxdraw::arms(c).filter(|_| !flags.contains(Flags::HIDDEN)) {
+            if c == '⎿' && !flags.contains(Flags::HIDDEN) {
+                // Result elbow: rises to the tool line above and turns toward the result text, in the session color.
+                // Opaque color: the trunk over the elbow shows no lighter overlap.
+                let t = (1.5 * s).round().max(1.0);
+                let cx = x + width * 0.5 - t * 0.5;
+                let mid = y + self.glyphs.text_mid - t * 0.5;
+                let color = to_linear4(mix(default_bg, accent, 0.6), 1.0);
+                boxdraw::elbow(&mut overlay, cx, y, mid, x + 2.4 * cw, 0.45 * cw, t, color);
+                // A trunk runs left of the diff frame: down to the next elbow of the tool, or to the bottom of the diff.
+                let next = trunks.iter().find(|tr| tr.0 == row).and_then(|tr| tr.1);
+                let end = match next {
+                    Some(next) => Some(oy + next as f32 * ch + prompt_dy(next) + row_dy[next]),
+                    None => trunk_end.iter().find(|te| te.0 == row).map(|te| te.1),
+                };
+                if let Some(end) = end {
+                    overlay.push(ui::rounded([cx.round(), y.round(), t, (end - y).round()], t * 0.5, color));
+                }
+            } else if let Some(a) = boxdraw::arms(c).filter(|_| !flags.contains(Flags::HIDDEN)) {
                 boxdraw::draw(&mut overlay, a, [x, y, width, ch], s.max(1.0).round(), to_linear4(fg, fg_a));
             } else if let Some(q) = annotate::block_quadrants(c) {
                 let (hw, hh) = ((width * 0.5).round(), (ch * 0.5).round());
@@ -1801,17 +2636,17 @@ impl State {
         // Inline code has no background; a faint chip under the mouse shows that a click copies it.
         for l in links.iter().filter(|l| l.copy && Some(&l.url) == hover_url.as_ref()) {
             let (dx, from) = shift[l.row];
-            let x = ox + l.start as f32 * cw + if l.start >= from { dx } else { 0.0 };
+            let x = ox + l.start as f32 * cw + if l.start >= from { dx } else { 0.0 } - pull_px(l.row, l.start);
             let pad = (3.0 * s).round();
-            let chip = [x - pad, oy + l.row as f32 * ch + (1.0 * s).round(), (l.end - l.start) as f32 * cw + 2.0 * pad, ch - (2.0 * s).round()];
+            let chip = [x - pad, oy + l.row as f32 * ch + row_dy[l.row] + (1.0 * s).round(), (l.end - l.start) as f32 * cw + 2.0 * pad, ch - (2.0 * s).round()];
             self.term_instances.push(ui::rounded(chip, (4.0 * s).round(), ui::alpha(fg_default, 0.1)));
         }
         // Artifact links: a chip in place of the URL.
         for l in links.iter().filter(|l| l.artifact) {
             let (dx, from) = shift[l.row];
-            let x = ox + l.start as f32 * cw + if l.start >= from { dx } else { 0.0 };
+            let x = ox + l.start as f32 * cw + if l.start >= from { dx } else { 0.0 } - pull_px(l.row, l.start);
             let w = (l.end - l.start) as f32 * cw;
-            let y = oy + l.row as f32 * ch;
+            let y = oy + l.row as f32 * ch + row_dy[l.row];
             let hot = Some(&l.url) == hover_url.as_ref();
             let chip = [x, y + (1.0 * s).round(), w, ch - (2.0 * s).round()];
             overlay.push(ui::rounded(
@@ -1841,6 +2676,8 @@ impl State {
             })
             .collect();
         self.row_shift = shift[pad..pad + self.rows].to_vec();
+        self.row_pull = pull[pad..pad + self.rows].to_vec();
+        self.row_spread = spread[pad..pad + self.rows].to_vec();
 
         // Erased letters fade out in the accent where they stood, while their cell stays empty.
         for &(at, p, c) in &self.ghosts {
@@ -1870,7 +2707,7 @@ impl State {
             self.caret_cell = hw_cursor.then_some(cursor.point);
             let (sdx, sfrom) = usize::try_from(cursor_row).ok().and_then(|r| self.row_shift.get(r).copied()).unwrap_or((0.0, 0));
             let cx = ox + cursor_col as f32 * cw + if cursor_col >= sfrom { sdx } else { 0.0 };
-            let cy = oy + crow as f32 * ch + if crow >= 0 { prompt_dy(crow as usize) } else { 0.0 };
+            let cy = oy + crow as f32 * ch + if crow >= 0 { prompt_dy(crow as usize) + spread.get(crow as usize).copied().unwrap_or(0.0) } else { 0.0 };
             self.cursor_target = match cursor.shape {
                 CursorShape::Beam => [cx, cy, thin, ch],
                 CursorShape::Underline => [cx, cy + ch - thin, cw, thin],
@@ -1886,28 +2723,39 @@ impl State {
         // The scrolling region: screen rows above the prompt (or its suggestions).
         let region_rows = input_top.saturating_sub(pad).min(self.rows);
         let screen_y = oy + pad as f32 * ch;
-        self.region_px = (screen_y, screen_y + region_rows as f32 * ch);
+        // The hidden pill is no text: its row then moves with the content.
         let texts: Vec<String> = grid[pad..pad + region_rows]
             .iter()
-            .map(|r| r.iter().map(|c| if c.c == '\0' { ' ' } else { c.c }).collect::<String>().trim_end().to_string())
+            .enumerate()
+            .map(|(i, r)| {
+                let end = pill.filter(|p| p.0 == pad + i).map_or(r.len(), |p| p.1);
+                r[..end].iter().map(|c| if c.c == '\0' { ' ' } else { c.c }).collect::<String>().trim_end().to_string()
+            })
             .collect();
         let wheel = self.app_wheel_at.is_some_and(|t| t.elapsed() < Duration::from_millis(500));
-        if wheel && self.smooth_scroll && self.scroll_frac == 0.0 {
-            if let Some(shift) = annotate::vertical_shift(&self.prev_rows, &texts) {
-                let limit = region_rows as f32 * ch;
-                self.app_frac = (self.app_frac - shift as f32 * ch).clamp(-limit, limit);
-                // Everything on screen before the move, the bands of earlier moves included, rebased on
-                // the new screen: fast wheel moves never leave an empty band at the edges.
-                let (rt, rb) = self.region_px;
-                let mut old = std::mem::take(&mut self.prev_instances);
-                old.extend(self.app_old.iter().filter(|i| !in_region(i, rt, rb)));
-                let dy = shift as f32 * ch;
-                old.retain_mut(|i| {
-                    i.pos[1] += dy;
-                    i.pos[1] + i.size[1] > rt - limit && i.pos[1] < rb + limit
-                });
-                self.app_old = old;
-            }
+        let shift = if wheel && self.smooth_scroll && self.scroll_frac == 0.0 { annotate::vertical_shift(&self.prev_rows, &texts) } else { None };
+        // Fixed rows of the app (a header, a footer, the row of an overlay) stay out of the move.
+        // One move can fail to show a fixed row: the rows found by the earlier moves of the same ease stay.
+        if let Some(shift) = shift {
+            let (top, bottom) = annotate::fixed_rows(&self.prev_rows, &texts, shift);
+            self.app_fixed = (self.app_fixed.0.max(top), self.app_fixed.1.max(bottom));
+        }
+        let (top, bottom) = if self.app_fixed.0 + self.app_fixed.1 < region_rows { self.app_fixed } else { (0, 0) };
+        self.region_px = (screen_y + top as f32 * ch, screen_y + (region_rows - bottom) as f32 * ch);
+        if let Some(shift) = shift {
+            let limit = self.region_px.1 - self.region_px.0;
+            self.app_frac = (self.app_frac - shift as f32 * ch).clamp(-limit, limit);
+            // Everything on screen before the move, the bands of earlier moves included, rebased on
+            // the new screen: fast wheel moves never leave an empty band at the edges.
+            let (rt, rb) = self.region_px;
+            let mut old = std::mem::take(&mut self.prev_instances);
+            old.extend(self.app_old.iter().filter(|i| !in_region(i, rt, rb)));
+            let dy = shift as f32 * ch;
+            old.retain_mut(|i| {
+                i.pos[1] += dy;
+                i.pos[1] + i.size[1] > rt - limit && i.pos[1] < rb + limit
+            });
+            self.app_old = old;
         }
         self.prev_rows = texts;
         let (rt, rb) = self.region_px;
@@ -1963,6 +2811,7 @@ impl State {
             self.app_frac -= self.app_frac * (1.0 - (-dt * SCROLL_EASE).exp());
             if self.app_frac.abs() < 0.5 {
                 self.app_frac = 0.0;
+                self.app_fixed = (0, 0);
                 self.app_old.clear();
             }
             moving = true;
@@ -2216,8 +3065,10 @@ impl App {
                 st.frame_instances.push(i);
             }
             let end = st.frame_instances.len();
-            st.renderer.add_clip(start as u32, end as u32, [x0, rt, w - x0, rb - rt]);
+            // The new screen stops where the band of the old one starts: frames cut at the edge stay out of the band.
             let (gy, gh) = if dy < 0.0 { (rb + dy, -dy) } else { (rt, dy) };
+            let (ny, nh) = if dy < 0.0 { (rt, (rb - rt + dy).max(0.0)) } else { (rt + dy, (rb - rt - dy).max(0.0)) };
+            st.renderer.add_clip(start as u32, end as u32, [x0, ny, w - x0, nh]);
             if gh > 0.0 {
                 let start = st.frame_instances.len();
                 for i in &st.app_old {
@@ -2279,6 +3130,10 @@ impl App {
             let label = quick::update_label(found);
             quick::draw_update(&mut st.frame_instances, &mut st.glyphs, r, &label, accent, st.update_hover, scale);
         }
+        if let (Some(r), Some((label, takeover))) = (st.sync_rect(), st.sync_label()) {
+            let icon = if takeover { '→' } else { '!' };
+            quick::draw_chip(&mut st.frame_instances, &mut st.glyphs, r, icon, &label, accent, st.sync_hover, scale);
+        }
         if st.settings_open {
             let l = st.settings_layout(self.themes.len());
             let view = settings::View {
@@ -2305,6 +3160,7 @@ impl App {
                     .or_else(|| std::env::current_dir().ok())
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_default(),
+                sync: st.sync_status.account().unwrap_or_default().to_string(),
                 hover: st.settings_hover,
                 accent: accent,
             };
@@ -2421,7 +3277,8 @@ impl ApplicationHandler<UserEvent> for App {
                 t.claude_id = s.claude_id;
                 t.name = s.name;
                 if let Some(title) = s.title {
-                    t.title = title;
+                    // Titles saved by older versions can still carry Claude's status glyph.
+                    t.title = clean_title(&title);
                 }
                 t.mark = s.mark;
                 t
@@ -2441,7 +3298,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         let active = saved_active.min(tabs.len() - 1);
         // Start the child before waiting on the GPU: it boots in parallel.
-        start_session(&self.event_proxy, &mut tabs[active], cols, rows, glyphs.cell_w, glyphs.cell_h);
+        start_session(&self.event_proxy, &self.sync, &mut tabs[active], cols, rows, glyphs.cell_w, glyphs.cell_h);
         log_line("pty");
         let renderer = gpu.join().expect("gpu thread");
         let mut glyphs = glyphs;
@@ -2475,12 +3332,21 @@ impl ApplicationHandler<UserEvent> for App {
             viewer: viewer::Viewer::new(self.config.viewer_width),
             viewer_drag: false,
             viewer_hover: None,
+            viewer_owner: None,
+            artifact_due: None,
             settings_open: false,
             settings_hover: None,
             quick_hover: false,
             settings_scroll: 0.0,
             update: None,
             update_hover: false,
+            sync: self.sync.clone(),
+            sync_status: self.sync.status(),
+            remote: std::collections::HashMap::new(),
+            pending_activate: None,
+            sync_alert: false,
+            sync_hover: false,
+            sync_form: None,
             chrome_hover: None,
             last_strip_click: Instant::now() - Duration::from_secs(1),
             list_scroll: 0.0,
@@ -2494,6 +3360,7 @@ impl ApplicationHandler<UserEvent> for App {
             wheel_acc: 0.0,
             app_wheel_at: None,
             app_frac: 0.0,
+            app_fixed: (0, 0),
             app_old: Vec::new(),
             prev_rows: Vec::new(),
             prev_instances: Vec::new(),
@@ -2507,6 +3374,8 @@ impl ApplicationHandler<UserEvent> for App {
             launcher: None,
             links: Vec::new(),
             row_shift: Vec::new(),
+            row_pull: Vec::new(),
+            row_spread: Vec::new(),
             link_hover: None,
             rename: None,
             rename_selected: false,
@@ -2544,11 +3413,20 @@ impl ApplicationHandler<UserEvent> for App {
             default_pt: self.config.font_size,
             shown: false,
         });
+        if let Some(st) = self.state.as_mut() {
+            for e in std::mem::take(&mut self.sync_backlog) {
+                st.on_sync(e);
+            }
+        }
         self.redraw();
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         let Some(st) = self.state.as_mut() else {
+            // The sync thread can answer before the window exists: keep its events.
+            if let UserEvent::Sync(e) = event {
+                self.sync_backlog.push(e);
+            }
             return;
         };
         let (id, event) = match event {
@@ -2564,6 +3442,25 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Viewer(e) => {
                 st.viewer.on_event(e);
+                return st.window.request_redraw();
+            }
+            UserEvent::Sync(e) => {
+                if !st.on_sync(e) {
+                    event_loop.exit();
+                }
+                return;
+            }
+            UserEvent::SyncForm(msg) => {
+                match msg {
+                    sync_form::Msg::Submit(f) => st.sync.send(sync::Cmd::Login {
+                        url: f.url,
+                        user: f.user,
+                        password: f.password,
+                        invite: f.invite,
+                        device: f.device,
+                    }),
+                    sync_form::Msg::Cancel => st.sync_form = None,
+                }
                 return st.window.request_redraw();
             }
         };
@@ -2584,6 +3481,10 @@ impl ApplicationHandler<UserEvent> for App {
                 tab.last_output = now;
                 if is_active {
                     st.dirty = true;
+                }
+                // The owner session printed: look for new artifacts once the output settles.
+                if st.viewer.open && st.viewer_owner == Some(id) {
+                    st.artifact_due = Some(now + ARTIFACT_SETTLE);
                 }
                 st.window.request_redraw();
             }
@@ -2786,12 +3687,12 @@ impl ApplicationHandler<UserEvent> for App {
                                 st.sidebar_visible = !st.sidebar_visible;
                                 return st.relayout();
                             }
-                            // Shows or hides the viewer, on the last page it showed.
+                            // Shows or hides the viewer, on the last page of this session.
                             "a" => {
                                 if st.viewer.open {
                                     st.close_viewer();
-                                } else if !st.viewer.url.is_empty() {
-                                    let url = st.viewer.url.clone();
+                                } else if !st.tabs[st.active].viewer_url.is_empty() {
+                                    let url = st.tabs[st.active].viewer_url.clone();
                                     let bg = self.themes[self.theme].colors[BACKGROUND];
                                     st.open_viewer(&url, bg);
                                 }
@@ -2825,6 +3726,27 @@ impl ApplicationHandler<UserEvent> for App {
                         Key::Character(c) if c == "-" && !m.shift_key() => return st.set_font(st.font_pt - 1.0),
                         Key::Character(c) if c == "0" => return st.set_font(st.default_pt),
                         _ => {}
+                    }
+                }
+                // Ctrl+Home / Ctrl+End move the caret through the text of Claude's prompt;
+                // with an empty prompt they reach Claude (top and bottom of the conversation).
+                if m.control_key() && !m.shift_key() && !m.alt_key() && persist::is_claude(&st.tabs[st.active].launch.program) {
+                    if let Key::Named(k @ (NamedKey::Home | NamedKey::End)) = event.logical_key {
+                        if let Some(n) = st.prompt_jump(k == NamedKey::End) {
+                            let app = st.mode().contains(TermMode::APP_CURSOR);
+                            let key = match (k == NamedKey::End, app) {
+                                (true, true) => "\x1bOC",
+                                (true, false) => "\x1b[C",
+                                (false, true) => "\x1bOD",
+                                (false, false) => "\x1b[D",
+                            };
+                            st.session().term.lock().scroll_display(Scroll::Bottom);
+                            if n > 0 {
+                                st.session().write(key.repeat(n).into_bytes());
+                            }
+                            st.last_key = Instant::now();
+                            return st.mark_dirty();
+                        }
                     }
                 }
                 if m.shift_key()
@@ -2993,6 +3915,15 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     _ => {}
                 }
+                let on_sync = st.on_sync_chip(position.x as f32, position.y as f32);
+                if on_sync != st.sync_hover {
+                    st.sync_hover = on_sync;
+                    st.window.request_redraw();
+                }
+                if on_sync && st.mouse_down.is_none() && !st.selecting {
+                    st.set_cursor_icon(CursorIcon::Pointer);
+                    return;
+                }
                 let on_update = st.on_update(position.x as f32, position.y as f32);
                 if on_update != st.update_hover {
                     st.update_hover = on_update;
@@ -3159,7 +4090,7 @@ impl ApplicationHandler<UserEvent> for App {
                             st.persist();
                             return event_loop.exit();
                         }
-                        Some(chrome::Hit::Drag) if !st.on_quick(x, y) && !st.on_update(x, y) => {
+                        Some(chrome::Hit::Drag) if !st.on_quick(x, y) && !st.on_update(x, y) && !st.on_sync_chip(x, y) => {
                             let now = Instant::now();
                             if now.duration_since(st.last_strip_click) < DOUBLE_CLICK {
                                 st.window.set_maximized(!maximized);
@@ -3182,6 +4113,13 @@ impl ApplicationHandler<UserEvent> for App {
                     annotate::open_url(update::RELEASES);
                     return;
                 }
+                // Sync chip: take the conversation over from the other PC.
+                if !st.settings_open && pressed && button == MouseButton::Left && st.on_sync_chip(st.mouse_px.x as f32, st.mouse_px.y as f32) {
+                    if st.sync_label().is_some_and(|(_, takeover)| takeover) {
+                        st.take_over();
+                    }
+                    return;
+                }
                 // Viewer panel: the drag handle, then the header buttons. A click elsewhere gives the keyboard back.
                 if !st.settings_open && st.viewer.open && button == MouseButton::Left {
                     if !pressed && std::mem::take(&mut st.viewer_drag) {
@@ -3200,6 +4138,7 @@ impl ApplicationHandler<UserEvent> for App {
                                 st.viewer.reload();
                                 return st.window.request_redraw();
                             }
+                            Some(viewer::ViewerHit::Lock) => return st.toggle_viewer_lock(),
                             Some(viewer::ViewerHit::Browser) => return annotate::open_url(&st.viewer.url),
                             Some(viewer::ViewerHit::Close) => return st.close_viewer(),
                             Some(viewer::ViewerHit::Header) => return,
@@ -3350,6 +4289,15 @@ impl ApplicationHandler<UserEvent> for App {
                             }
                             st.window.request_redraw();
                         }
+                        settings::Hit::Sync => {
+                            if st.sync_status.account().is_some() {
+                                st.sync.send(sync::Cmd::Logout);
+                            } else {
+                                st.toggle_settings();
+                                st.open_sync_form(&self.themes[self.theme]);
+                            }
+                            st.window.request_redraw();
+                        }
                         settings::Hit::Close | settings::Hit::Outside => st.toggle_settings(),
                         settings::Hit::Card => {}
                     }
@@ -3442,7 +4390,13 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(st) = self.state.as_mut() else {
             return;
         };
-        let next_pause = st.run_pauses();
+        if st.artifact_due.is_some_and(|at| at <= Instant::now()) {
+            st.update_viewer();
+        }
+        let next_pause = match (st.run_pauses(), st.artifact_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         // 60 fps for UI effects, 30 fps for the backdrop alone, otherwise sleep.
         let ui = st.tabs.iter().any(|t| t.working() || t.done || t.bell) || st.rename.is_some() || st.accent_fading() || !st.glows.is_empty() || (st.viewer.open && st.viewer.loading);
         let frame = if ui {
@@ -3483,6 +4437,11 @@ const PARENT_SESSION_VARS: [&str; 11] = [
 ];
 
 fn main() {
+    // Run by Claude as a hook: no window, nothing printed.
+    if std::env::args().nth(1).as_deref() == Some(hook::ARG) {
+        hook::run();
+        return;
+    }
     let start = *START.get_or_init(Instant::now);
     for var in PARENT_SESSION_VARS {
         // SAFETY: single-threaded here, before any thread or child process exists.
@@ -3499,6 +4458,8 @@ fn main() {
 
     let event_loop = EventLoop::<UserEvent>::with_user_event().build().expect("event loop");
     let event_proxy = event_loop.create_proxy();
+    // Only a channel and a thread here: the sync thread reads its files itself.
+    let sync_handle = sync::spawn(event_proxy.clone());
     let mut app = App {
         start,
         config,
@@ -3509,14 +4470,47 @@ fn main() {
         theme,
         state: None,
         update_started: false,
+        sync: sync_handle,
+        sync_backlog: Vec::new(),
     };
     let _ = event_loop.run_app(&mut app);
+    if let Some(st) = app.state.as_ref() {
+        st.window.set_visible(false);
+    }
+    // Last upload and lease release, capped: the exit never waits on the network for long.
+    app.sync.flush(Duration::from_secs(2));
     // Frozen children would survive the console close as suspended zombies.
     if let Some(st) = app.state.as_mut() {
         for t in &mut st.tabs {
-            t.set_paused(false);
+            t.thaw();
         }
     }
     // ConPTY teardown can block; the OS reclaims everything.
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_spread_keeps_the_last_item() {
+        let mut dy = vec![0.0; 8];
+        // Three options on rows 3, 4-5 (wrapped) and 6; row 7 below stays.
+        spread_rows(&mut dy, &[(3, 3), (4, 5), (6, 6)], 8.0, 40.0);
+        assert_eq!(dy, vec![-16.0, -16.0, -16.0, -16.0, -8.0, -8.0, 0.0, 0.0]);
+        let mut capped = vec![0.0; 12];
+        spread_rows(&mut capped, &(1..11).map(|r| (r, r)).collect::<Vec<_>>(), 8.0, 36.0);
+        assert_eq!(capped[0], -36.0);
+    }
+
+    #[test]
+    fn chip_pull_round_trips() {
+        let p = [(20, 10), (40, 5)];
+        assert_eq!((pulled(&p, 9), pulled(&p, 20), pulled(&p, 45)), (0, 10, 15));
+        // Columns 10..20 and 35..40 hold hidden URL cells: never drawn.
+        for col in (0..10).chain(20..35).chain(40..60) {
+            assert_eq!(unpull(&p, col - pulled(&p, col)), col);
+        }
+    }
 }

@@ -77,6 +77,17 @@ fn bar(out: &mut Vec<Instance>, x: f32, y: f32, w: f32, h: f32, color: [f32; 4])
     }
 }
 
+/// Claude's result elbow (⎿) as a connector: a stroke down from `top` at `x`, a quarter turn of
+/// radius `r`, then right along `y` to `right`. `t` is the stroke width in px.
+#[allow(clippy::too_many_arguments)]
+pub fn elbow(out: &mut Vec<Instance>, x: f32, top: f32, y: f32, right: f32, r: f32, t: f32, color: [f32; 4]) {
+    // One shader shape: the stroked bottom-left corner of a rounded rect, with smooth edges.
+    let (x, top, y, t) = (x.round(), top.round(), y.round(), t.round().max(1.0));
+    let mut i = crate::ui::rounded([x, top, right.round() - x, y + t - top], (r + t).round(), color);
+    i.uv[3] = (4 | ((t as u32) << 3)) as f32;
+    out.push(i);
+}
+
 /// Draws the cell [x, y, w, h]; `t` is the light stroke width in px.
 pub fn draw(out: &mut Vec<Instance>, a: Arms, cell: [f32; 4], t: f32, color: [f32; 4]) {
     let [x, y, w, h] = cell;

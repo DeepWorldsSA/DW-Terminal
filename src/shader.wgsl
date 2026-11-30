@@ -137,7 +137,19 @@ fn shade(in: CellOut) -> Shade {
         }
         case 3u: {
             // Rounded rect: params.xy is the half size, params.z the corner radius.
-            let dist = rounded_dist(in.local, in.params.xy, in.params.z);
+            // params.w flags square edges: 1 = top, 2 = bottom (a block cut by the screen edge).
+            let cut = u32(in.params.w);
+            if (cut & 4u) != 0u {
+                // Elbow: the bottom-left corner of a large rounded rect, a stroke inside its edge.
+                // params.w >> 3 is the stroke width in px.
+                let big = 4096.0;
+                let p = in.local - vec2f(big - in.params.x, in.params.y - big);
+                let d = rounded_dist(p, vec2f(big), in.params.z);
+                let t = f32(cut >> 3u);
+                return solid(in.color.rgb, in.color.a * clamp(0.5 - d, 0.0, 1.0) * clamp(0.5 + d + t, 0.0, 1.0));
+            }
+            let square = ((cut & 1u) != 0u && in.local.y < 0.0) || ((cut & 2u) != 0u && in.local.y >= 0.0);
+            let dist = rounded_dist(in.local, in.params.xy, select(in.params.z, 0.0, square));
             return solid(in.color.rgb, in.color.a * clamp(0.5 - dist, 0.0, 1.0));
         }
         case 4u: {

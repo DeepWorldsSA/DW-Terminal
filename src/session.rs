@@ -18,6 +18,10 @@ pub enum UserEvent {
     Usage(crate::usage::Usage),
     /// Title and load state of the built-in viewer.
     Viewer(crate::viewer::ViewerEvent),
+    /// Conversation sync thread.
+    Sync(crate::sync::SyncEvent),
+    /// Sign-in form of the sync.
+    SyncForm(crate::sync_form::Msg),
 }
 
 /// Tags every terminal event with the id of the session that produced it.
@@ -61,12 +65,14 @@ impl Session {
         cell_w: f32,
         cell_h: f32,
         cwd: Option<std::path::PathBuf>,
+        extra_env: Vec<(String, String)>,
     ) -> std::io::Result<Self> {
-        let env = HashMap::from([
+        let mut env = HashMap::from([
             ("TERM".to_string(), "xterm-256color".to_string()),
             ("COLORTERM".to_string(), "truecolor".to_string()),
             ("TERM_PROGRAM".to_string(), "DWTerminal".to_string()),
         ]);
+        env.extend(extra_env);
         let options = tty::Options {
             shell: Some(Shell::new(program, args)),
             working_directory: cwd.or_else(|| std::env::current_dir().ok()),
