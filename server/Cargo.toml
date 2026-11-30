@@ -1,0 +1,30 @@
+[package]
+name = "dw-sync"
+description = "End-to-end encrypted sync server for DW Terminal"
+license = "MIT"
+version = "0.1.0"
+edition = "2024"
+
+# Standalone package: not a member of the root dw-terminal package.
+[workspace]
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+futures-util = { version = "0.3", default-features = false }
+getrandom = "0.4"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+subtle = "2.6"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
+
+[dev-dependencies]
+tower = { version = "0.5", default-features = false, features = ["util"] }
+ureq = { version = "3.5", default-features = false, features = ["json"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
