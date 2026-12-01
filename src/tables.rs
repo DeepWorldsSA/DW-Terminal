@@ -15,6 +15,8 @@ pub struct Table {
     pub header: (usize, usize),
     /// Content rows of each body row, a wrapped row spans several: [first, last].
     pub rows: Vec<(usize, usize)>,
+    /// Raw Markdown ("| a | b |" over "|---|---|"): `top` and `bottom` are the first and last text rows.
+    pub markdown: bool,
 }
 
 fn ch(row: &[Cell], i: usize) -> char {
@@ -82,12 +84,48 @@ pub fn tables(rows: &[Vec<Cell>]) -> Vec<Table> {
         }
         match (bottom, header) {
             (Some(bottom), Some(header)) => {
-                out.push(Table { top: r, bottom, left, right, seps, header, rows: groups });
+                out.push(Table { top: r, bottom, left, right, seps, header, rows: groups, markdown: false });
                 r = bottom + 1;
             }
             // A box without a header separator is a drawing, not a table.
             _ => r += 1,
         }
+    }
+    out.extend(markdown_tables(rows));
+    out
+}
+
+/// Raw Markdown tables: a "| a | b |" header, a "|---|:--|" separator with its pipes in the same
+/// columns, then at least one body row. The pipes of the header give the column lines.
+fn markdown_tables(rows: &[Vec<Cell>]) -> Vec<Table> {
+    let mut out = Vec::new();
+    let mut r = 0;
+    while r + 2 < rows.len() {
+        let Some((left, right)) = span(&rows[r]).filter(|&(a, b)| b > a + 2) else {
+            r += 1;
+            continue;
+        };
+        let seps = tees(&rows[r], left, right, '|');
+        let pipes = |row: &[Cell]| {
+            span(row) == Some((left, right)) && ch(row, left) == '|' && ch(row, right) == '|' && seps.iter().all(|&s| ch(row, s) == '|')
+        };
+        let rule = |row: &[Cell]| {
+            pipes(row)
+                && (left..=right).all(|i| matches!(ch(row, i), '|' | '-' | ':' | ' '))
+                && (left..=right).filter(|&i| ch(row, i) == '|').count() == seps.len() + 2
+                && (left..=right).any(|i| ch(row, i) == '-')
+        };
+        if !pipes(&rows[r]) || !rule(&rows[r + 1]) {
+            r += 1;
+            continue;
+        }
+        let body: Vec<usize> = (r + 2..rows.len()).take_while(|&i| pipes(&rows[i]) && !rule(&rows[i])).collect();
+        let Some(&last) = body.last() else {
+            r += 1;
+            continue;
+        };
+        out.push(Table { top: r, bottom: last, left, right, seps, header: (r, r), rows: body.iter().map(|&i| (i, i)).collect(), markdown: true });
+        r = last + 1;
     }
     out
 }
@@ -129,6 +167,26 @@ mod tests {
         assert_eq!((t.top, t.bottom, t.left, t.right, t.seps.clone()), (0, 7, 2, 19, vec![11]));
         assert_eq!(t.header, (1, 1));
         assert_eq!(t.rows, vec![(3, 3), (5, 6)]);
+    }
+
+    #[test]
+    fn markdown_table() {
+        let g = grid(&[
+            "  | Variant     | Durée  |",
+            "  |-------------|:------:|",
+            "  | Vault       | 0,55 s |",
+            "  | Mantle High | 1,0 s  |",
+            "  next paragraph",
+        ]);
+        let t = tables(&g);
+        assert_eq!(t.len(), 1);
+        let t = &t[0];
+        assert!(t.markdown);
+        assert_eq!((t.top, t.bottom, t.left, t.right, t.seps.clone()), (0, 3, 2, 25, vec![16]));
+        assert_eq!(t.header, (0, 0));
+        assert_eq!(t.rows, vec![(2, 2), (3, 3)]);
+        // A pipe line without a separator row is not a table.
+        assert!(tables(&grid(&["| a | b |", "| c | d |"])).is_empty());
     }
 
     #[test]

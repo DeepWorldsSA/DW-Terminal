@@ -2297,7 +2297,9 @@ impl State {
         }
         // Tables: a soft card in place of the borders, the header in the accent over a thin line,
         // striped body rows and faint column lines.
-        let tables = tables::tables(&grid);
+        let mut tables = tables::tables(&grid);
+        // A Markdown table inside a code block stays code.
+        tables.retain(|t| !t.markdown || !in_code[t.top..=t.bottom].iter().any(|&c| c));
         let mut table_at: Vec<Option<usize>> = vec![None; n];
         for (k, t) in tables.iter().enumerate() {
             table_at[t.top..=t.bottom].fill(Some(k));
@@ -2305,7 +2307,9 @@ impl State {
             let ry = |r: usize| oy + r as f32 * ch + row_dy[r];
             let half = (0.5 * ch).round();
             let (x0, x1) = (cx(t.top, t.left) + (0.5 * cw).round(), cx(t.top, t.right) + (0.5 * cw).round());
-            let (y0, y1) = (ry(t.top) + half, ry(t.bottom) + half);
+            // Box tables: the card runs between the middles of the borders. Markdown has no borders:
+            // the card takes half a row around the text.
+            let (y0, y1) = if t.markdown { (ry(t.top) - half, ry(t.bottom) + ch + half) } else { (ry(t.top) + half, ry(t.bottom) + half) };
             let inset = (4.0 * s).round();
             self.term_instances.push(ui::rounded([x0, y0, x1 - x0, y1 - y0], (8.0 * s).round(), ui::alpha(fg_default, 0.035)));
             for (a, b) in t.rows.iter().skip(1).step_by(2) {
@@ -2533,7 +2537,8 @@ impl State {
             }
             if let Some(t) = table_at[row].map(|k| &tables[k]).filter(|t| col >= t.left && col <= t.right) {
                 // The card replaces the borders; the header text takes the accent.
-                if ('\u{2500}'..='\u{257F}').contains(&c) {
+                let md_border = t.markdown && (row == t.header.1 + 1 || (c == '|' && (col == t.left || col == t.right || t.seps.contains(&col))));
+                if ('\u{2500}'..='\u{257F}').contains(&c) || md_border {
                     c = ' ';
                 } else if row >= t.header.0 && row <= t.header.1 {
                     fg = accent;
