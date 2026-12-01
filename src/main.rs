@@ -2347,7 +2347,8 @@ impl State {
                 shift[a.row] = (indent, 0);
             }
             let pad = (ch * 0.3).round();
-            let x0 = ox + (a0.dot as f32 - 1.0) * cw + indent;
+            let left = agents.iter().map(|a| a.dot).min().unwrap_or(a0.dot);
+            let x0 = ox + (left as f32 - 1.0) * cw + indent;
             let r = [
                 x0,
                 oy + a0.row as f32 * ch + spread[a0.row] - pad - lift,
@@ -2355,10 +2356,12 @@ impl State {
                 (a1.row - a0.row + 1) as f32 * ch + spread[a1.row] - spread[a0.row] + 2.0 * pad,
             ];
             self.term_instances.push(ui::rounded(r, (8.0 * s).round(), ui::alpha(fg_default, 0.04)));
-            for a in agents.iter().filter(|a| a.current) {
+            // In selection mode the "❯" row takes the pill; otherwise the agent on view has it.
+            let choosing = agents.iter().any(|a| a.marker.is_some());
+            for a in agents.iter().filter(|a| if choosing { a.marker.is_some() } else { a.current }) {
                 let inset = (4.0 * s).round();
                 let pill = [r[0] + inset, oy + a.row as f32 * ch + spread[a.row] - lift, r[2] - 2.0 * inset, ch];
-                self.term_instances.push(ui::rounded(pill, (5.0 * s).round(), to_linear4(accent, 0.12)));
+                self.term_instances.push(ui::rounded(pill, (5.0 * s).round(), to_linear4(accent, if choosing { 0.2 } else { 0.12 })));
             }
         }
         // Selection menus: a soft card, the selected option on a pill, numbers in badges, drawn checkboxes.
@@ -2641,11 +2644,17 @@ impl State {
                 let within = |span: Option<(usize, usize)>| span.is_some_and(|(x, y)| col >= x && col <= y);
                 let lit = a.busy || a.current;
                 fg = text_fg;
-                if col == a.dot {
+                if a.marker == Some(col) {
+                    // The pill shows the selection: the cursor glyph is not drawn.
+                    c = ' ';
+                } else if col == a.dot {
                     fg = if lit { accent } else { text_fg };
                     fg_a = if lit { 1.0 } else { 0.4 };
                 } else if col <= a.name_end {
                     bold = true;
+                    if a.marker.is_some() {
+                        fg = accent;
+                    }
                 } else if within(a.desc) {
                     fg_a = 0.6;
                 } else if within(a.status) {
