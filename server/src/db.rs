@@ -28,12 +28,27 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "OFF")?;
     conn.execute_batch(SCHEMA)?;
+    migrate(&conn)?;
     // Created once; every user's KDF salt depends on it, so it must never change.
     conn.execute(
         "INSERT OR IGNORE INTO meta(key, value) VALUES('server_id', ?1)",
         [random::<16>().to_vec()],
     )?;
     Ok(conn)
+}
+
+/// Columns added after the first release: a database made by an older server gets them here.
+fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    let has = conn
+        .prepare("SELECT 1 FROM pragma_table_info('users') WHERE name = 'settings_version'")?
+        .exists([])?;
+    if !has {
+        conn.execute_batch(
+            "ALTER TABLE users ADD COLUMN settings_version INT NOT NULL DEFAULT 0;
+             ALTER TABLE users ADD COLUMN settings_blob BLOB;",
+        )?;
+    }
+    Ok(())
 }
 
 pub fn server_id(conn: &Connection) -> rusqlite::Result<Vec<u8>> {

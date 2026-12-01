@@ -386,6 +386,52 @@ fn tabs_cas() {
 }
 
 #[test]
+fn settings_cas() {
+    let s = start(QUOTA);
+    let t = s.register("alice", "pc1");
+    assert_eq!(s.call("GET", "/v1/settings", Some(&t)).status, 204);
+    assert_eq!(s.call("GET", "/v1/state", Some(&t)).json()["settings_version"], 0);
+    let r = s.send("PUT", "/v1/settings?base=0", Some(&t), b"set1".to_vec(), "application/octet-stream");
+    assert_eq!((r.status, r.json()), (200, json!({"version": 1})));
+    let r = s.send("PUT", "/v1/settings?base=0", Some(&t), b"set2".to_vec(), "application/octet-stream");
+    assert_eq!((r.status, r.json()), (409, json!({"version": 1})));
+    let r = s.call("GET", "/v1/settings", Some(&t));
+    assert_eq!((r.status, r.body.as_slice()), (200, &b"set1"[..]));
+    assert_eq!(r.headers.get("x-version").unwrap(), "1");
+    assert_eq!(s.call("GET", "/v1/state", Some(&t)).json()["settings_version"], 1);
+    // The tabs keep their own version.
+    assert_eq!(s.call("GET", "/v1/state", Some(&t)).json()["tabs_version"], 0);
+    let r = s.send("PUT", "/v1/settings?base=1", Some(&t), vec![0u8; 16 * 1024 + 1], "application/octet-stream");
+    assert_eq!(r.status, 413);
+}
+
+#[test]
+fn old_database_gets_the_settings_columns() {
+    let db = std::env::temp_dir().join(format!("dw-sync-old-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&db);
+    {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch(
+            "CREATE TABLE users(name TEXT PRIMARY KEY, auth_hash BLOB, wrapped_dk BLOB, invite_hash BLOB, invite_exp INT,
+                 tabs_version INT NOT NULL DEFAULT 0, tabs_blob BLOB, created INT NOT NULL);
+             INSERT INTO users(name, tabs_version, tabs_blob, created) VALUES('alice', 3, x'01', 0);",
+        )
+        .unwrap();
+    }
+    let c = dw_sync::db::open(&db).unwrap();
+    let row: (i64, i64, Option<Vec<u8>>) = c
+        .query_row("SELECT tabs_version, settings_version, settings_blob FROM users WHERE name = 'alice'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    assert_eq!(row, (3, 0, None));
+    drop(c);
+    // A second open finds the columns and changes nothing.
+    drop(dw_sync::db::open(&db).unwrap());
+    let _ = std::fs::remove_file(&db);
+}
+
+#[test]
 fn quota_and_body_limit() {
     let s = start(1000);
     let t = s.register("alice", "pc1");

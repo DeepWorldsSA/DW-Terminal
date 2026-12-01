@@ -28,6 +28,7 @@ pub fn routes() -> Router<AppState> {
         .route("/v1/password", post(password))
         .route("/v1/state", get(state))
         .route("/v1/tabs", get(get_tabs).put(put_tabs))
+        .route("/v1/settings", get(get_settings).put(put_settings))
         .route("/v1/conv/{id}/open", post(open_conv))
         .route("/v1/conv/{id}/chunk", put(put_chunk))
         .route("/v1/conv/{id}/chunks", get(get_chunks))
@@ -260,7 +261,11 @@ async fn password(
 
 async fn state(State(st): State<AppState>, caller: Caller) -> Result<Json<Value>, ApiError> {
     with_db(&st, move |c| {
-        let tabs_version: i64 = c.query_row("SELECT tabs_version FROM users WHERE name = ?1", [&caller.user], |r| r.get(0))?;
+        let (tabs_version, settings_version): (i64, i64) = c.query_row(
+            "SELECT tabs_version, settings_version FROM users WHERE name = ?1",
+            [&caller.user],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         let t = now();
         let mut q = c.prepare(
             "SELECT c.id, c.gen, c.len, c.epoch, c.owner, c.live_until, d.name
@@ -282,7 +287,7 @@ async fn state(State(st): State<AppState>, caller: Caller) -> Result<Json<Value>
                 }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Json(json!({"tabs_version": tabs_version, "convs": convs})))
+        Ok(Json(json!({"tabs_version": tabs_version, "settings_version": settings_version, "convs": convs})))
     })
     .await
 }
@@ -322,6 +327,44 @@ async fn put_tabs(State(st): State<AppState>, caller: Caller, Query(q): Query<Ta
         }
         tx.execute(
             "UPDATE users SET tabs_version = ?1, tabs_blob = ?2 WHERE name = ?3",
+            params![version + 1, body.to_vec(), caller.user],
+        )?;
+        tx.commit()?;
+        Ok(Json(json!({"version": version + 1})).into_response())
+    })
+    .await
+}
+
+/// Largest settings blob: a few hundred bytes of key = value lines, sealed.
+const SETTINGS_MAX: usize = 16 * 1024;
+
+async fn get_settings(State(st): State<AppState>, caller: Caller) -> Result<Response, ApiError> {
+    let row = with_db(&st, move |c| {
+        Ok(c.query_row("SELECT settings_version, settings_blob FROM users WHERE name = ?1", [&caller.user], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
+        })?)
+    })
+    .await?;
+    let (version, Some(blob)) = row else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
+    let mut resp = blob.into_response();
+    resp.headers_mut().insert("x-version", HeaderValue::from(version));
+    Ok(resp)
+}
+
+async fn put_settings(State(st): State<AppState>, caller: Caller, Query(q): Query<TabsQuery>, body: Bytes) -> Result<Response, ApiError> {
+    if body.len() > SETTINGS_MAX {
+        return Err(ApiError::Status(StatusCode::PAYLOAD_TOO_LARGE));
+    }
+    with_db(&st, move |c| {
+        let tx = c.transaction()?;
+        let version: i64 = tx.query_row("SELECT settings_version FROM users WHERE name = ?1", [&caller.user], |r| r.get(0))?;
+        if q.base != version {
+            return Err(ApiError::Json(StatusCode::CONFLICT, json!({"version": version})));
+        }
+        tx.execute(
+            "UPDATE users SET settings_version = ?1, settings_blob = ?2 WHERE name = ?3",
             params![version + 1, body.to_vec(), caller.user],
         )?;
         tx.commit()?;
