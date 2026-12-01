@@ -492,21 +492,31 @@ fn start_session(proxy: &EventLoopProxy<UserEvent>, sync: &sync::Handle, tab: &m
             env.push((hook::ENV.to_string(), tab.hook_key.clone()));
         }
     }
-    let proxy = Proxy {
+    let tab_id = tab.id;
+    let make_proxy = || Proxy {
         proxy: proxy.clone(),
-        id: tab.id,
+        id: tab_id,
     };
-    match Session::spawn(
-        proxy,
-        tab.launch.program.clone(),
-        args,
-        cols,
-        rows,
-        cell_w,
-        cell_h,
-        tab.launch.cwd.clone(),
-        env,
-    ) {
+    args.append(&mut tab.once);
+    let (program, mut before) = resolve_program(&tab.launch.program);
+    before.extend(args);
+    let spawned = Session::spawn(make_proxy(), program, before, cols, rows, cell_w, cell_h, tab.launch.cwd.clone(), env);
+    // Claude Code not installed: a shell explains it, and the tab keeps its Claude launch for the next start.
+    if let (Err(e), true) = (&spawned, claude) {
+        log_line(&format!("spawn failed: {e}"));
+        let shell = Session::spawn(make_proxy(), shell_program().to_string(), missing_claude_args(), cols, rows, cell_w, cell_h, tab.launch.cwd.clone(), Vec::new());
+        match shell {
+            Ok(session) => {
+                tab.session = Some(session);
+                tab.started_at = std::time::SystemTime::now();
+                tab.last_output = Instant::now();
+                tab.burst_start = Instant::now();
+            }
+            Err(e) => log_line(&format!("shell spawn failed: {e}")),
+        }
+        return;
+    }
+    match spawned {
         Ok(session) => {
             tab.session = Some(session);
             tab.started_at = std::time::SystemTime::now();
@@ -527,6 +537,61 @@ fn start_session(proxy: &EventLoopProxy<UserEvent>, sync: &sync::Handle, tab: &m
         }
         Err(e) => log_line(&format!("spawn failed: {e}")),
     }
+}
+
+/// CreateProcess runs only .exe files, and npm installs Claude Code as `claude.cmd`.
+/// Returns the program to run and the arguments that go before the tab's own.
+fn resolve_program(program: &str) -> (String, Vec<String>) {
+    let plain = (program.to_string(), Vec::new());
+    if std::path::Path::new(program).extension().is_some() {
+        return plain;
+    }
+    let Some(path) = std::env::var_os("PATH") else { return plain };
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path).collect();
+    if dirs.iter().any(|d| d.join(format!("{program}.exe")).is_file()) {
+        return plain;
+    }
+    let Some(dir) = dirs.iter().find(|d| d.join(format!("{program}.cmd")).is_file()) else { return plain };
+    let text = |p: std::path::PathBuf| p.to_string_lossy().to_string();
+    // The target of the npm shim, run directly: cmd.exe would mangle the JSON of --settings.
+    if persist::is_claude(program)
+        && let Some(target) = shim_target(dir, &dir.join(format!("{program}.cmd")))
+    {
+        if target.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+            return (text(target), Vec::new());
+        }
+        if let Some(node) = std::iter::once(dir).chain(dirs.iter()).map(|d| d.join("node.exe")).find(|p| p.is_file()) {
+            return (text(node), vec![text(target)]);
+        }
+    }
+    ("cmd.exe".to_string(), vec!["/d".to_string(), "/c".to_string(), text(dir.join(format!("{program}.cmd")))])
+}
+
+/// The file an npm `.cmd` shim runs: its last quoted path under `%dp0%`, when that file exists.
+fn shim_target(dir: &std::path::Path, shim: &std::path::Path) -> Option<std::path::PathBuf> {
+    let body = std::fs::read_to_string(shim).ok()?;
+    body.split('"')
+        .filter_map(|part| part.strip_prefix("%dp0%\\").or_else(|| part.strip_prefix("%~dp0\\")))
+        .map(|rel| dir.join(rel))
+        .filter(|p| p.is_file())
+        .last()
+}
+
+/// PowerShell 7 when it is installed, else Windows PowerShell, which every Windows has.
+fn shell_program() -> &'static str {
+    let found = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("pwsh.exe").is_file()));
+    if found { "pwsh" } else { "powershell" }
+}
+
+/// A shell that says Claude Code is missing and how to install it.
+fn missing_claude_args() -> Vec<String> {
+    let script = concat!(
+        "Write-Host ''; Write-Host '  Claude Code is not installed on this PC.' -ForegroundColor Yellow; ",
+        "Write-Host '  Install it:  irm https://claude.ai/install.ps1 | iex'; ",
+        "Write-Host '  or with npm: npm install -g @anthropic-ai/claude-code'; ",
+        "Write-Host '  Then restart DW Terminal.'; Write-Host ''"
+    );
+    ["-NoLogo", "-NoExit", "-Command", script].map(String::from).to_vec()
 }
 
 /// Unmarked sessions first, then one group per mark, each in creation order.
@@ -4143,7 +4208,7 @@ impl ApplicationHandler<UserEvent> for App {
                                     st.spawn_tab(&self.event_proxy, &self.program, &args, base.as_deref());
                                 }
                                 launcher::Preset::Shell => {
-                                    st.spawn_tab(&self.event_proxy, "pwsh", &["-NoLogo".to_string()], base.as_deref())
+                                    st.spawn_tab(&self.event_proxy, shell_program(), &["-NoLogo".to_string()], base.as_deref())
                                 }
                             }
                         }
@@ -4620,6 +4685,24 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn npm_shim_target() {
+        let dir = std::env::temp_dir().join(format!("dw-shim-{}", std::process::id()));
+        let bin = dir.join("node_modules").join("@anthropic-ai").join("claude-code").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("claude.exe"), b"").unwrap();
+        let shim = dir.join("claude.cmd");
+        std::fs::write(&shim, "@ECHO off\r\nCALL :find_dp0\r\n\"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\"   %*\r\n").unwrap();
+        assert_eq!(super::shim_target(&dir, &shim), Some(dir.join(r"node_modules\@anthropic-ai\claude-code\bin\claude.exe")));
+        // An older shim runs node on cli.js.
+        std::fs::write(dir.join("node_modules/@anthropic-ai/claude-code/cli.js"), b"").unwrap();
+        std::fs::write(&shim, r#""%_prog%"  "%dp0%\node_modules\@anthropic-ai\claude-code\cli.js" %*"#).unwrap();
+        assert_eq!(super::shim_target(&dir, &shim), Some(dir.join(r"node_modules\@anthropic-ai\claude-code\cli.js")));
+        std::fs::write(&shim, r#""%dp0%\missing.exe" %*"#).unwrap();
+        assert_eq!(super::shim_target(&dir, &shim), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::*;
 
     #[test]
