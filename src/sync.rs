@@ -75,6 +75,8 @@ pub enum Cmd {
     Folder { remote: String, local: PathBuf },
     /// The UI renamed (or failed to rename) the downloaded transcript over the local one.
     Installed { id: String, ok: bool },
+    /// A shared setting changed on this PC: key, value.
+    Setting(String, String),
     Flush(Sender<()>),
 }
 
@@ -90,6 +92,8 @@ pub enum SyncEvent {
     LoginDone(Result<(), String>),
     /// A Claude session hook answered: the UI reads the new session ids.
     Hooks,
+    /// Shared settings changed on another PC: key, value. Keys changed here and not sent yet are left out.
+    Settings(Vec<(String, String)>),
 }
 
 /// What the server knows of one conversation, seen from this PC.
@@ -252,6 +256,7 @@ impl Account {
     }
 }
 
+#[derive(Debug)]
 enum Fail {
     Net(String),
     Auth,
@@ -417,6 +422,25 @@ fn tail_has_turn(path: &Path, from: u64) -> bool {
 }
 
 /// True when `path` starts with the `len` bytes of `head`.
+/// The shared settings of this PC and its actions: the first push to an empty server.
+fn local_settings() -> Vec<(String, String)> {
+    let mut pairs = crate::config::shared_pairs();
+    let actions = crate::actions::load();
+    if !actions.is_empty() {
+        pairs.push((crate::actions::SYNC_KEY.to_string(), crate::actions::sync_value(&actions)));
+    }
+    pairs
+}
+
+/// "key = value" lines to pairs, in their order. Lines without "=" are skipped.
+fn parse_settings(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .filter(|(k, _)| !k.is_empty())
+        .collect()
+}
+
 fn starts_with(path: &Path, head: &Path, len: u64) -> bool {
     let (Ok(a), Ok(b)) = (File::open(path), File::open(head)) else {
         return false;
@@ -480,6 +504,15 @@ struct Worker {
     remote_tabs_version: u64,
     known: Vec<String>,
     tabs_last: String,
+    /// Settings version this PC holds, and the server's. None: the server has no settings yet (older server).
+    settings_version: u64,
+    remote_settings_version: Option<u64>,
+    /// Last settings text exchanged with the server, all keys, also those this version does not know.
+    settings_last: String,
+    /// Settings changed here and not on the server yet.
+    settings_out: Vec<(String, String)>,
+    /// The local shared settings, all of them: the base of the first push to an empty server.
+    settings_seed: fn() -> Vec<(String, String)>,
     tabs_out: Option<String>,
     folders: Vec<(String, PathBuf)>,
     status: Status,
@@ -506,6 +539,11 @@ impl Worker {
             remote_tabs_version: 0,
             known: Vec::new(),
             tabs_last: String::new(),
+            settings_version: 0,
+            remote_settings_version: None,
+            settings_last: String::new(),
+            settings_out: Vec::new(),
+            settings_seed: local_settings,
             tabs_out: None,
             folders: Vec::new(),
             status: Status::SignedOut,
@@ -743,6 +781,16 @@ impl Worker {
                     c.mode = Mode::Broken;
                 }
             }
+            // Signed out, nothing is queued: a later sign-in must not publish old local changes.
+            Cmd::Setting(_, _) if self.account.is_none() => {}
+            Cmd::Setting(key, value) => {
+                self.settings_out.retain(|(k, _)| *k != key);
+                self.settings_out.push((key, value));
+                self.save_state();
+                if self.account.is_some() && !self.waiting() {
+                    self.sync_settings();
+                }
+            }
             Cmd::Flush(done) => {
                 if self.account.is_some() && !self.waiting() {
                     self.flush();
@@ -792,6 +840,7 @@ impl Worker {
     fn flush(&mut self) {
         let deadline = Instant::now() + Duration::from_millis(1500);
         let _ = self.push_tabs();
+        self.sync_settings();
         let owned: Vec<String> = self.convs.iter().filter(|(_, c)| c.mode == Mode::Owned).map(|(id, _)| id.clone()).collect();
         for id in owned {
             if Instant::now() >= deadline {
@@ -822,6 +871,8 @@ impl Worker {
             self.pull_tabs()?;
         }
         self.renew()?;
+        // After the leases: a server without settings must not stop the conversations.
+        self.sync_settings();
         // A PC that stopped running a conversation frees it: take it over silently.
         for (id, c) in self.convs.iter_mut() {
             if matches!(c.mode, Mode::Held(_)) && state.get(id).is_none_or(|r| !r.live) {
@@ -838,6 +889,12 @@ impl Worker {
         }
         let v = reply.json();
         self.remote_tabs_version = v["tabs_version"].as_u64().unwrap_or(0);
+        self.remote_settings_version = v["settings_version"].as_u64();
+        // A server without settings: changes made now are not kept for a later server.
+        if self.remote_settings_version.is_none() && !self.settings_out.is_empty() {
+            self.settings_out.clear();
+            self.save_state();
+        }
         let mut map = HashMap::new();
         for c in v["convs"].as_array().into_iter().flatten() {
             let Some(id) = c["id"].as_str() else { continue };
@@ -1220,6 +1277,108 @@ impl Worker {
         }
     }
 
+    /// Pulls newer settings, then pushes the ones changed here. Errors are logged only.
+    fn sync_settings(&mut self) {
+        let Some(remote) = self.remote_settings_version else { return };
+        if remote > self.settings_version
+            && let Err(f) = self.pull_settings()
+        {
+            crate::log_line(&format!("sync: settings pull: {f:?}"));
+            return;
+        }
+        if !self.settings_out.is_empty()
+            && let Err(f) = self.push_settings(true)
+        {
+            crate::log_line(&format!("sync: settings push: {f:?}"));
+        }
+    }
+
+    fn pull_settings(&mut self) -> Result<(), Fail> {
+        let reply = self.call("GET", "/v1/settings", None)?;
+        match reply.status {
+            200 => {}
+            204 => return Ok(()),
+            404 => {
+                self.remote_settings_version = None;
+                return Ok(());
+            }
+            s => return Err(Fail::Http(s)),
+        }
+        let version = reply.version.ok_or_else(|| Fail::Bad("settings without X-Version".into()))?;
+        if version <= self.settings_version {
+            return Ok(());
+        }
+        let (user, dk) = match &self.account {
+            Some(a) => (a.user.clone(), a.dk.clone()),
+            None => return Ok(()),
+        };
+        let text = sc::open_settings(&dk, &reply.body, &user, version).map_err(Fail::Bad)?;
+        self.settings_version = version;
+        self.settings_last = text;
+        self.save_state();
+        let pending: Vec<&str> = self.settings_out.iter().map(|(k, _)| k.as_str()).collect();
+        let changed: Vec<(String, String)> = parse_settings(&self.settings_last)
+            .into_iter()
+            .filter(|(k, _)| !pending.contains(&k.as_str()))
+            .collect();
+        if !changed.is_empty() {
+            self.emit(SyncEvent::Settings(changed));
+        }
+        Ok(())
+    }
+
+    /// The last server text with the changes of this PC over it. `retry`: after a conflict, pull and push once more.
+    fn push_settings(&mut self, retry: bool) -> Result<(), Fail> {
+        if self.remote_settings_version.is_none() {
+            return Ok(());
+        }
+        // Nothing on the server yet: this PC publishes all its shared settings, not only the one changed.
+        let mut map = if self.settings_version == 0 && self.settings_last.is_empty() {
+            (self.settings_seed)()
+        } else {
+            parse_settings(&self.settings_last)
+        };
+        for (k, v) in &self.settings_out {
+            match map.iter_mut().find(|(mk, _)| mk == k) {
+                Some(e) => e.1 = v.clone(),
+                None => map.push((k.clone(), v.clone())),
+            }
+        }
+        map.sort();
+        let text: String = map.iter().map(|(k, v)| format!("{k} = {v}\n")).collect();
+        if text == self.settings_last {
+            self.settings_out.clear();
+            self.save_state();
+            return Ok(());
+        }
+        let (user, dk) = match &self.account {
+            Some(a) => (a.user.clone(), a.dk.clone()),
+            None => return Ok(()),
+        };
+        let next = self.settings_version + 1;
+        let body = sc::seal_settings(&dk, &text, &user, next);
+        let reply = self.call("PUT", &format!("/v1/settings?base={}", self.settings_version), Some((&body, BINARY)))?;
+        match reply.status {
+            200 | 204 => {
+                self.settings_version = reply.json()["version"].as_u64().unwrap_or(next);
+                self.remote_settings_version = Some(self.settings_version);
+                self.settings_last = text;
+                self.settings_out.clear();
+                self.save_state();
+                Ok(())
+            }
+            409 if retry => {
+                self.pull_settings()?;
+                self.push_settings(false)
+            }
+            404 => {
+                self.remote_settings_version = None;
+                Ok(())
+            }
+            s => Err(Fail::Http(s)),
+        }
+    }
+
     fn pull_tabs(&mut self) -> Result<(), Fail> {
         let reply = self.call("GET", "/v1/tabs", None)?;
         if reply.status == 204 {
@@ -1356,6 +1515,9 @@ impl Worker {
         self.tabs_version = 0;
         self.known.clear();
         self.tabs_last.clear();
+        self.settings_version = 0;
+        self.settings_last.clear();
+        self.settings_out.clear();
         self.save_state();
     }
 
@@ -1371,6 +1533,9 @@ impl Worker {
                 ["tabs", v] => self.tabs_version = v.parse().unwrap_or(0),
                 ["last", rest @ ..] => self.tabs_last = rest.join("\t").replace("\\n", "\n"),
                 ["known", id] => self.known.push(id.to_string()),
+                ["settings", v] => self.settings_version = v.parse().unwrap_or(0),
+                ["slast", rest @ ..] => self.settings_last = rest.join("\t").replace("\\n", "\n"),
+                ["sout", k, v @ ..] => self.settings_out.push((k.to_string(), v.join("\t"))),
                 ["conv", id, g, s, e, fp] => {
                     let fp = sc::unhex(fp).and_then(|b| <[u8; 32]>::try_from(b).ok()).unwrap_or_default();
                     let rec = Rec {
@@ -1392,6 +1557,10 @@ impl Worker {
         out.push_str(&format!("last\t{}\n", self.tabs_last.replace('\n', "\\n")));
         for id in &self.known {
             out.push_str(&format!("known\t{id}\n"));
+        }
+        out.push_str(&format!("settings\t{}\nslast\t{}\n", self.settings_version, self.settings_last.replace('\n', "\\n")));
+        for (k, v) in &self.settings_out {
+            out.push_str(&format!("sout\t{k}\t{v}\n"));
         }
         for (id, r) in &self.recs {
             out.push_str(&format!("conv\t{id}\t{}\t{}\t{}\t{}\n", r.generation, r.synced, r.epoch, sc::hex(&r.fp)));
@@ -1484,6 +1653,16 @@ fn save_account(path: &Path, acc: &Account) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_text_parses() {
+        let pairs = super::parse_settings("font = 
+theme = Abyss
+# note
+future_key = a=b
+");
+        assert_eq!(pairs, vec![("font".into(), "".into()), ("theme".into(), "Abyss".into()), ("future_key".into(), "a=b".into())]);
+    }
+
     use super::*;
 
     fn temp(name: &str, data: &[u8]) -> PathBuf {
@@ -1709,6 +1888,39 @@ mod tests {
             _ => None,
         });
         assert_eq!(pulled, Some(vec![id.clone()]));
+
+        // A change made while signed out is never queued.
+        let mut out = worker(root.join("d")).0;
+        out.handle(Cmd::Setting("theme".into(), "Paper".into()));
+        assert!(out.settings_out.is_empty());
+
+        // Settings: the first push carries all of A's shared settings; B gets them.
+        a.settings_seed = || vec![("theme".into(), "Abyss".into()), ("sound".into(), "true".into())];
+        let settings = |ev: &Receiver<SyncEvent>| {
+            ev.try_iter().filter_map(|e| if let SyncEvent::Settings(s) = e { Some(s) } else { None }).last().unwrap_or_default()
+        };
+        a.fetch_state().unwrap();
+        a.settings_out = vec![("font_size".into(), "12".into()), ("future_key".into(), "x".into())];
+        a.sync_settings();
+        assert!(a.settings_out.is_empty());
+        b.fetch_state().unwrap();
+        b.sync_settings();
+        let mut got = settings(&ev_b);
+        got.sort();
+        assert_eq!(got, [("font_size", "12"), ("future_key", "x"), ("sound", "true"), ("theme", "Abyss")].map(|(k, v)| (k.to_string(), v.to_string())));
+        // Both change a different key; B pushes first. A merges and keeps both changes and the unknown key.
+        b.settings_out = vec![("theme".into(), "Grove".into())];
+        b.sync_settings();
+        a.settings_out = vec![("sound".into(), "false".into())];
+        a.fetch_state().unwrap();
+        a.remote_settings_version = Some(a.settings_version);
+        assert!(a.push_settings(true).is_ok());
+        assert!(a.settings_out.is_empty());
+        b.fetch_state().unwrap();
+        b.sync_settings();
+        let mut got = settings(&ev_b);
+        got.sort();
+        assert_eq!(got, [("font_size", "12"), ("future_key", "x"), ("sound", "false"), ("theme", "Grove")].map(|(k, v)| (k.to_string(), v.to_string())));
 
         b.close(&id, true);
 

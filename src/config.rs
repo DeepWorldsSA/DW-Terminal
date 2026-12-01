@@ -1,4 +1,34 @@
 use std::path::PathBuf;
+use std::sync::OnceLock;
+
+/// Keys the sync shares between PCs: preferences that do not depend on the machine.
+/// Paths, pixel widths and ClearType stay local.
+pub const SHARED: &[&str] = &[
+    "theme",
+    "font",
+    "font_size",
+    "animate",
+    "smooth_scroll",
+    "color_fade",
+    "sound",
+    "sound_wait_all",
+    "sound_focused",
+    "auto_update",
+    "usage",
+    "type_glow",
+    "erase_fade",
+    "type_color",
+    "type_white",
+    "viewer",
+];
+
+type SaveHook = Box<dyn Fn(&str, &str) + Send + Sync>;
+static SAVE_HOOK: OnceLock<SaveHook> = OnceLock::new();
+
+/// Called after each `save` of a shared key: the sync sends the change to the other PCs.
+pub fn on_shared_save(hook: SaveHook) {
+    let _ = SAVE_HOOK.set(hook);
+}
 
 pub struct Config {
     pub font: Option<String>,
@@ -158,8 +188,28 @@ pub fn save_list(key: &str, items: &[String]) {
     save(key, &items.join(" | "));
 }
 
-/// Rewrites one `key = value` line, or appends it. Keeps comments and other keys.
+/// The shared keys as config.txt holds them now: the first settings sent to an empty server.
+pub fn shared_pairs() -> Vec<(String, String)> {
+    let text = path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .filter(|(k, _)| SHARED.contains(&k.as_str()))
+        .collect()
+}
+
+/// Saves a change made on this PC: a shared key also goes to the sync.
 pub fn save(key: &str, value: &str) {
+    write(key, value);
+    if SHARED.contains(&key)
+        && let Some(hook) = SAVE_HOOK.get()
+    {
+        hook(key, value);
+    }
+}
+
+/// Rewrites one `key = value` line, or appends it. Keeps comments and other keys.
+pub fn write(key: &str, value: &str) {
     let Some(path) = path() else { return };
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let mut found = false;

@@ -1678,6 +1678,8 @@ impl State {
                     self.persist();
                 }
             }
+            // App handles the settings before this point.
+            E::Settings(_) => {}
             E::Hooks => {
                 if self.apply_hooks() {
                     self.persist();
@@ -3134,6 +3136,60 @@ enum LaunchCmd {
 }
 
 impl App {
+    /// Settings changed on another PC: written to config.txt, then applied as the settings panel does.
+    fn apply_settings(&mut self, changes: Vec<(String, String)>) {
+        for (k, v) in &changes {
+            if k == actions::SYNC_KEY {
+                if let Some(list) = actions::from_sync_value(v) {
+                    actions::save(&list);
+                    if let Some(st) = self.state.as_mut() {
+                        st.actions = list;
+                    }
+                }
+            } else if config::SHARED.contains(&k.as_str()) {
+                config::write(k, v);
+            }
+        }
+        let new = config::load();
+        let Some(st) = self.state.as_mut() else {
+            self.theme = Theme::index_of(&self.themes, &new.theme);
+            self.config = new;
+            return;
+        };
+        let theme = Theme::index_of(&self.themes, &new.theme);
+        if theme != self.theme {
+            self.theme = theme;
+            let light = self.themes[theme].name == "Paper";
+            st.window.set_theme(Some(if light { winit::window::Theme::Light } else { winit::window::Theme::Dark }));
+        }
+        if (new.font_size - st.default_pt).abs() > 0.01 {
+            st.set_font(new.font_size);
+            st.default_pt = st.font_pt;
+        }
+        st.animate_bg = new.animate;
+        st.smooth_scroll = new.smooth_scroll;
+        st.color_fade = new.color_fade;
+        st.type_color = new.type_color;
+        st.type_white = new.type_white;
+        if st.type_glow != new.type_glow {
+            st.type_glow = new.type_glow;
+            st.glows.clear();
+        }
+        if st.erase_fade != new.erase_fade {
+            st.erase_fade = new.erase_fade;
+            st.ghosts.clear();
+        }
+        usage::ENABLED.store(new.usage, std::sync::atomic::Ordering::Relaxed);
+        st.show_usage = new.usage;
+        if new.auto_update && !self.update_started {
+            self.update_started = true;
+            update::spawn(self.event_proxy.clone());
+        }
+        // A font family takes effect at the next start: the glyph cache is built once.
+        self.config = new;
+        st.mark_dirty();
+    }
+
     fn redraw(&mut self) {
         let Some(st) = self.state.as_mut() else {
             return;
@@ -3574,9 +3630,14 @@ impl ApplicationHandler<UserEvent> for App {
             default_pt: self.config.font_size,
             shown: false,
         });
-        if let Some(st) = self.state.as_mut() {
-            for e in std::mem::take(&mut self.sync_backlog) {
-                st.on_sync(e);
+        for e in std::mem::take(&mut self.sync_backlog) {
+            match e {
+                sync::SyncEvent::Settings(changes) => self.apply_settings(changes),
+                e => {
+                    if let Some(st) = self.state.as_mut() {
+                        st.on_sync(e);
+                    }
+                }
             }
         }
         self.redraw();
@@ -3604,6 +3665,10 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Viewer(e) => {
                 st.viewer.on_event(e);
                 return st.window.request_redraw();
+            }
+            UserEvent::Sync(sync::SyncEvent::Settings(changes)) => {
+                self.apply_settings(changes);
+                return;
             }
             UserEvent::Sync(e) => {
                 if !st.on_sync(e) {
@@ -4654,6 +4719,8 @@ fn main() {
     let event_proxy = event_loop.create_proxy();
     // Only a channel and a thread here: the sync thread reads its files itself.
     let sync_handle = sync::spawn(event_proxy.clone());
+    let hook = sync_handle.clone();
+    config::on_shared_save(Box::new(move |k, v| hook.send(sync::Cmd::Setting(k.to_string(), v.to_string()))));
     let mut app = App {
         start,
         config,

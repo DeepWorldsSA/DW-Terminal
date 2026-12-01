@@ -78,6 +78,12 @@ pub fn tabs_aad(user: &str, version: u64) -> Vec<u8> {
     a
 }
 
+pub fn settings_aad(user: &str, version: u64) -> Vec<u8> {
+    let mut a = user_aad(0x04, user);
+    a.extend_from_slice(&version.to_le_bytes());
+    a
+}
+
 fn dk_aad(user: &str) -> Vec<u8> {
     let mut a = MAGIC.to_vec();
     a.push(0x03);
@@ -154,6 +160,15 @@ pub fn seal_tabs(dk: &[u8; 32], text: &str, user: &str, version: u64) -> Vec<u8>
 pub fn open_tabs(dk: &[u8; 32], body: &[u8], user: &str, version: u64) -> Result<String, String> {
     let plain = open(dk, body, &tabs_aad(user, version), TABS_MAX)?;
     String::from_utf8(plain).map_err(|_| "tabs blob is not UTF-8".to_string())
+}
+
+pub fn seal_settings(dk: &[u8; 32], text: &str, user: &str, version: u64) -> Vec<u8> {
+    seal(dk, text.as_bytes(), &settings_aad(user, version))
+}
+
+pub fn open_settings(dk: &[u8; 32], body: &[u8], user: &str, version: u64) -> Result<String, String> {
+    let plain = open(dk, body, &settings_aad(user, version), 64 << 10)?;
+    String::from_utf8(plain).map_err(|_| "settings blob is not UTF-8".to_string())
 }
 
 /// "8-4-4-4-12" UUID text to its 16 bytes.
@@ -242,6 +257,18 @@ mod tests {
         assert!(open_chunk(&DK, &body, "alice", &CONV, 1, 5, n).is_err());
         assert!(open_chunk(&DK, &body, "alice", &CONV, 1, 0, n + 1).is_err());
         assert!(open_chunk(&[1; 32], &body, "alice", &CONV, 1, 0, n).is_err());
+    }
+
+    #[test]
+    fn settings_and_tabs_blobs_do_not_swap() {
+        let dk = [9u8; 32];
+        let s = seal_settings(&dk, "theme = Abyss
+", "u", 1);
+        assert_eq!(open_settings(&dk, &s, "u", 1).unwrap(), "theme = Abyss
+");
+        assert!(open_tabs(&dk, &s, "u", 1).is_err());
+        assert!(open_settings(&dk, &s, "u", 2).is_err());
+        assert!(open_settings(&dk, &seal_tabs(&dk, "x", "u", 1), "u", 1).is_err());
     }
 
     #[test]
