@@ -3,7 +3,7 @@ use serde_json::Value;
 use winit::event_loop::EventLoopProxy;
 use winit::window::Window;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
-use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
+use wry::{NewWindowResponse, PageLoadEvent, WebContext, WebView, WebViewBuilder};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::session::UserEvent;
@@ -29,6 +29,7 @@ pub struct Submit {
 pub struct Form {
     view: WebView,
     _context: WebContext,
+    shown: std::cell::Cell<bool>,
 }
 
 /// Centered in a window of `w` x `h` physical px.
@@ -84,7 +85,17 @@ impl Form {
         let built = WebViewBuilder::new_with_web_context(&mut context)
             .with_html(html)
             .with_bounds(bounds(r))
+            .with_background_color(theme.bg_rgba)
+            .with_visible(false)
             .with_focused(true)
+            .with_on_page_load_handler({
+                let proxy = proxy.clone();
+                move |event, _| {
+                    if matches!(event, PageLoadEvent::Finished) {
+                        let _ = proxy.send_event(UserEvent::FormLoaded);
+                    }
+                }
+            })
             .with_navigation_handler(|url| url.starts_with("about:") || url.starts_with("data:"))
             .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
             .with_ipc_handler(move |req| {
@@ -95,7 +106,15 @@ impl Form {
             })
             .build_as_child(window);
         match built {
-            Ok(view) => Some(Self { view, _context: context }),
+            Ok(view) => {
+                // Shown even if the load event never comes.
+                let late = proxy.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    let _ = late.send_event(UserEvent::FormLoaded);
+                });
+                Some(Self { view, _context: context, shown: std::cell::Cell::new(false) })
+            }
             Err(e) => {
                 crate::log_line(&format!("sync form: {e}"));
                 None
@@ -107,6 +126,16 @@ impl Form {
         let _ = self.view.set_bounds(bounds(r));
     }
 
+    /// Shows the form once its page is loaded, with the caret in the first field.
+    pub fn show(&self) {
+        if self.shown.replace(true) {
+            return;
+        }
+        let _ = self.view.set_visible(true);
+        let _ = self.view.focus();
+        let _ = self.view.evaluate_script("document.querySelector('input')?.focus()");
+    }
+
     pub fn error(&self, msg: &str) {
         let _ = self.view.evaluate_script(&format!("showError({})", js(msg)));
     }
@@ -114,6 +143,8 @@ impl Form {
 
 /// CSS colors of the current theme.
 pub struct Colors {
+    /// The background as RGBA, painted by WebView2 before the page loads.
+    pub bg_rgba: (u8, u8, u8, u8),
     pub bg: String,
     pub fg: String,
     pub accent: String,

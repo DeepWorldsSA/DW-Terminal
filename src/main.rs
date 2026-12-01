@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod action_form;
+mod actions;
 mod annotate;
 mod boxdraw;
 mod choices;
@@ -288,6 +290,8 @@ struct Tab {
     sync_cwd: Option<String>,
     /// Added from the shared list: its transcript may not be here yet.
     from_remote: bool,
+    /// Arguments of the first start only (an action's command): a restart does not run them again.
+    once: Vec<String>,
     /// The server answered for this tab: activation no longer waits for it.
     gate_done: bool,
     /// Sidebar text for the sync state.
@@ -342,6 +346,7 @@ impl Tab {
             gate_done: false,
             note: String::new(),
             hook_key: uuid::Uuid::new_v4().to_string(),
+            once: Vec::new(),
         }
     }
 
@@ -682,6 +687,9 @@ struct State {
     sync_alert: bool,
     sync_hover: bool,
     sync_form: Option<sync_form::Form>,
+    /// Actions of this PC, and the open editor with the index it edits (None: a new action).
+    actions: Vec<actions::Action>,
+    action_form: Option<(action_form::Form, Option<usize>)>,
     chrome_hover: Option<chrome::Hit>,
     last_strip_click: Instant,
     /// Session list scroll, eased toward the target for smooth wheel steps.
@@ -793,6 +801,7 @@ impl State {
             self.scale(),
             self.glyphs.cell_h,
             &rows,
+            &self.chip_widths(),
             self.list_scroll,
         )
     }
@@ -850,6 +859,18 @@ impl State {
         }
     }
 
+    /// Gives the keyboard back to the window after a WebView closed or hid. Without it no window
+    /// has the focus, and Windows plays its error sound on every key.
+    fn take_focus(&self) {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(h) = self.window.window_handle()
+            && let RawWindowHandle::Win32(w) = h.as_raw()
+        {
+            // SAFETY: the handle belongs to this live window, on its own thread.
+            unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(w.hwnd.get() as _) };
+        }
+    }
+
     fn close_viewer(&mut self) {
         self.save_viewer();
         if let Some(tab) = self.owner_index().map(|i| &mut self.tabs[i]) {
@@ -858,6 +879,7 @@ impl State {
         self.viewer_owner = None;
         self.viewer.hide();
         self.viewer_hover = None;
+        self.take_focus();
         self.relayout();
     }
 
@@ -1160,7 +1182,7 @@ impl State {
 
     fn settings_layout(&self, themes: usize) -> settings::Layout {
         let (w, h) = self.renderer.size();
-        settings::Layout::new(w, h, self.scale(), self.glyphs.cell_h, themes, self.settings_scroll)
+        settings::Layout::new(w, h, self.scale(), self.glyphs.cell_w, self.glyphs.cell_h, themes, self.actions.len(), self.settings_scroll)
     }
 
     fn toggle_settings(&mut self) {
@@ -1688,6 +1710,7 @@ impl State {
             E::LoginDone(r) => match r {
                 Ok(()) => {
                     self.sync_form = None;
+                    self.take_focus();
                     self.persist();
                 }
                 Err(msg) => {
@@ -1764,6 +1787,10 @@ impl State {
         let css = |c: Rgb| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b);
         let accent = self.tabs[self.active].accent();
         let colors = sync_form::Colors {
+            bg_rgba: {
+                let c = theme.colors[theme::BACKGROUND];
+                (c.r, c.g, c.b, 255)
+            },
             bg: css(theme.colors[theme::BACKGROUND]),
             fg: css(theme.colors[theme::FOREGROUND]),
             accent: css(accent),
@@ -1787,6 +1814,10 @@ impl State {
         if let Some(form) = &self.sync_form {
             let (w, h) = self.renderer.size();
             form.set_bounds(sync_form::rect(w, h, self.scale()));
+        }
+        if let Some((form, _)) = &self.action_form {
+            let (w, h) = self.renderer.size();
+            form.set_bounds(action_form::rect(w, h, self.scale()));
         }
         self.snap_cursor = true;
         self.mark_dirty();
@@ -3090,13 +3121,116 @@ impl State {
                 true
             }
             Hit::Resize => true,
+            Hit::Action(i) => {
+                self.run_action(i, app);
+                true
+            }
+            Hit::AddAction => {
+                self.open_action_form(None, app.theme);
+                true
+            }
         }
     }
+
+    /// New tab: the command runs once (Claude prompt or PowerShell). Current tab: typed, then Enter.
+    fn run_action(&mut self, i: usize, app: &AppCtx) {
+        let Some(a) = self.actions.get(i).cloned() else { return };
+        if a.target == actions::Target::Current {
+            if self.tabs.is_empty() {
+                return;
+            }
+            self.paste_text(a.command.trim_end());
+            // Enter apart from the text: Claude takes a fast burst with Enter as one pasted block.
+            let (proxy, tab) = (app.proxy.clone(), self.tabs[self.active].id);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(250));
+                let _ = proxy.send_event(UserEvent::ActionEnter(tab));
+            });
+            return;
+        }
+        let cwd = a.cwd.clone().filter(|p| p.is_dir()).or_else(|| app.cwd.map(std::path::Path::to_path_buf));
+        let (program, once) = match a.program {
+            actions::Program::Claude => ("claude", vec![a.command.trim().to_string()]),
+            actions::Program::PowerShell => (shell_program(), actions::powershell_args(&a.command)),
+        };
+        let before = self.tabs.len();
+        let id = self.next_id;
+        let launch = Launch {
+            program: program.to_string(),
+            args: Vec::new(),
+            cwd: cwd.or_else(|| std::env::current_dir().ok()),
+        };
+        let mut tab = Tab::new(id, launch, a.color % TAB_COLORS.len());
+        self.next_id += 1;
+        if persist::is_claude(program) {
+            let claimed: Vec<String> = self.tabs.iter().filter_map(|t| t.claude_id.clone()).collect();
+            tab.claude_id = take_claude_id(&mut tab.launch.args, tab.launch.cwd.as_deref(), &claimed);
+        }
+        tab.name = Some(a.name.clone());
+        tab.once = once;
+        start_session(&self.proxy, &self.sync, &mut tab, self.cols, self.rows, self.glyphs.cell_w, self.glyphs.cell_h);
+        if tab.session.is_some() {
+            self.tabs.push(tab);
+            self.activate(before);
+            self.persist();
+        }
+    }
+
+    fn open_action_form(&mut self, index: Option<usize>, theme: &Theme) {
+        if self.action_form.is_some() || self.sync_form.is_some() {
+            return;
+        }
+        let action = index.and_then(|i| self.actions.get(i).cloned()).unwrap_or(actions::Action {
+            name: String::new(),
+            color: self.actions.len() % TAB_COLORS.len(),
+            target: actions::Target::NewTab,
+            program: actions::Program::Claude,
+            cwd: None,
+            command: String::new(),
+        });
+        let (w, h) = self.renderer.size();
+        let css = |c: Rgb| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b);
+        let colors = sync_form::Colors {
+            bg_rgba: {
+                let c = theme.colors[theme::BACKGROUND];
+                (c.r, c.g, c.b, 255)
+            },
+            bg: css(theme.colors[theme::BACKGROUND]),
+            fg: css(theme.colors[theme::FOREGROUND]),
+            accent: css(self.tabs[self.active].accent()),
+        };
+        self.action_form = action_form::Form::open(&self.window, &self.proxy, action_form::rect(w, h, self.scale()), &colors, index, &action).map(|f| (f, index));
+    }
+
+    /// Label widths of the action chips, then of the "+" chip.
+    fn chip_widths(&self) -> Vec<f32> {
+        self.actions
+            .iter()
+            .map(|a| ui::text_width(&self.glyphs, &a.name))
+            .chain(std::iter::once(ui::text_width(&self.glyphs, add_chip_label(&self.actions))))
+            .collect()
+    }
+}
+
+/// The "+" chip names itself while the list is empty.
+fn add_chip_label(actions: &[actions::Action]) -> &'static str {
+    if actions.is_empty() { "+ Action" } else { "+" }
+}
+
+/// "New tab · Claude · /commit-and-report", for the settings list.
+fn action_summary(a: &actions::Action) -> String {
+    let place = match (a.target, a.program) {
+        (actions::Target::Current, _) => "Current tab",
+        (_, actions::Program::Claude) => "New Claude tab",
+        (_, actions::Program::PowerShell) => "New PowerShell tab",
+    };
+    format!("{place} · {}", a.command.lines().next().unwrap_or(""))
 }
 
 /// What a State method needs from App to spawn sessions.
 struct AppCtx<'a> {
     proxy: &'a EventLoopProxy<UserEvent>,
+    theme: &'a Theme,
     program: &'a str,
     args: &'a [String],
     cwd: Option<&'a std::path::Path>,
@@ -3242,6 +3376,7 @@ impl App {
             st.window.scale_factor() as f32,
             st.glyphs.cell_h,
             &rows,
+            &st.chip_widths(),
             st.list_scroll,
         );
         // Keep the scroll in range, and bring the active row into view after a switch.
@@ -3264,14 +3399,19 @@ impl App {
             accent: accent,
             time,
         };
+        let chips: Vec<(&str, [f32; 4])> =
+            st.actions.iter().map(|a| (a.name.as_str(), to_linear4(TAB_COLORS[a.color % TAB_COLORS.len()], 1.0))).collect();
         let (list_start, list_end) = sidebar::draw(
             &mut st.frame_instances,
             &mut st.glyphs,
             &self.themes[self.theme],
             &layout,
             &rows,
+            &chips,
+            add_chip_label(&st.actions),
             &draw_state,
         );
+        drop(chips);
         drop(rows);
         st.renderer.set_clip(Some((list_start as u32, list_end as u32, layout.list_clip())));
         if st.app_frac != 0.0 && st.scroll_frac == 0.0 && st.scroll_pad == 0 {
@@ -3385,6 +3525,7 @@ impl App {
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_default(),
                 sync: st.sync_status.account().unwrap_or_default().to_string(),
+                actions: st.actions.iter().map(|a| (a.name.clone(), to_linear4(TAB_COLORS[a.color % TAB_COLORS.len()], 1.0), action_summary(a))).collect(),
                 hover: st.settings_hover,
                 accent: accent,
             };
@@ -3473,7 +3614,7 @@ impl ApplicationHandler<UserEvent> for App {
 
         // The renderer is not ready yet: compute the first grid from the window size.
         let size = window.inner_size();
-        let layout = sidebar::Layout::new(true, self.config.sidebar_width, size.height as f32, scale, glyphs.cell_h, &[], 0.0);
+        let layout = sidebar::Layout::new(true, self.config.sidebar_width, size.height as f32, scale, glyphs.cell_h, &[], &[], 0.0);
         let pad = (PADDING * scale).round();
         let cols = ((size.width as f32 - layout.width - 2.0 * pad) / glyphs.cell_w - RESERVE_COLS).floor().max(2.0) as usize;
         let rows = ((size.height as f32 - (chrome::TITLE_H * scale).round() - (BOTTOM_PAD * scale).round()) / glyphs.cell_h)
@@ -3571,6 +3712,8 @@ impl ApplicationHandler<UserEvent> for App {
             sync_alert: false,
             sync_hover: false,
             sync_form: None,
+            actions: actions::load(),
+            action_form: None,
             chrome_hover: None,
             last_strip_click: Instant::now() - Duration::from_secs(1),
             list_scroll: 0.0,
@@ -3685,6 +3828,44 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 return;
             }
+            UserEvent::ActionForm(msg) => {
+                match msg {
+                    action_form::Msg::Save { index, action } => {
+                        match index.filter(|&i| i < st.actions.len()) {
+                            Some(i) => st.actions[i] = action,
+                            None => st.actions.push(action),
+                        }
+                        actions::save(&st.actions);
+                        st.sync.send(sync::Cmd::Setting(actions::SYNC_KEY.to_string(), actions::sync_value(&st.actions)));
+                    }
+                    action_form::Msg::Delete(i) if i < st.actions.len() => {
+                        st.actions.remove(i);
+                        actions::save(&st.actions);
+                        st.sync.send(sync::Cmd::Setting(actions::SYNC_KEY.to_string(), actions::sync_value(&st.actions)));
+                    }
+                    _ => {}
+                }
+                st.action_form = None;
+                st.take_focus();
+                return st.mark_dirty();
+            }
+            UserEvent::FormLoaded => {
+                if let Some(f) = &st.sync_form {
+                    f.show();
+                }
+                if let Some((f, _)) = &st.action_form {
+                    f.show();
+                }
+                return;
+            }
+            UserEvent::ActionEnter(tab) => {
+                if let Some(t) = st.tabs.iter().find(|t| t.id == tab)
+                    && let Some(session) = &t.session
+                {
+                    session.write(b"\r".as_slice());
+                }
+                return;
+            }
             UserEvent::SyncForm(msg) => {
                 match msg {
                     sync_form::Msg::Submit(f) => st.sync.send(sync::Cmd::Login {
@@ -3694,7 +3875,10 @@ impl ApplicationHandler<UserEvent> for App {
                         invite: f.invite,
                         device: f.device,
                     }),
-                    sync_form::Msg::Cancel => st.sync_form = None,
+                    sync_form::Msg::Cancel => {
+                        st.sync_form = None;
+                        st.take_focus();
+                    }
                 }
                 return st.window.request_redraw();
             }
@@ -3775,6 +3959,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let ctx = AppCtx {
             proxy: &self.event_proxy,
+            theme: &self.themes[self.theme],
             program: &self.program,
             args: &self.args,
             cwd: self.config.base_dir.as_deref(),
@@ -4566,6 +4751,8 @@ impl ApplicationHandler<UserEvent> for App {
                             }
                             st.window.request_redraw();
                         }
+                        settings::Hit::Action(i) => st.open_action_form(Some(i), &self.themes[self.theme]),
+                        settings::Hit::NewAction => st.open_action_form(None, &self.themes[self.theme]),
                         settings::Hit::Close | settings::Hit::Outside => st.toggle_settings(),
                         settings::Hit::Card => {}
                     }
@@ -4585,6 +4772,10 @@ impl ApplicationHandler<UserEvent> for App {
                             st.launcher = Some(launcher::Launcher::new(anchor, &self.config.favorites, &self.config.recents));
                             st.window.request_redraw();
                             return;
+                        }
+                        if let Some(Hit::Action(i)) = hit {
+                            st.open_action_form(Some(i), &self.themes[self.theme]);
+                            return st.window.request_redraw();
                         }
                         if let Some(Hit::Select(i) | Hit::Close(i)) = hit {
                             let anchor = (st.mouse_px.x as f32, st.mouse_px.y as f32);

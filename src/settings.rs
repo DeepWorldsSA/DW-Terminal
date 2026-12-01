@@ -4,7 +4,8 @@ use crate::sidebar::{GAP, INNER, MARGIN, RADIUS, SECTION};
 use crate::theme::{BACKGROUND, FOREGROUND, Theme, to_linear4};
 use crate::ui::{Rect, alpha, inside, rect, rounded, text, text_centered};
 
-const CARD_WIDTH: f32 = 520.0;
+/// Width of one column of the card, in logical px.
+const COLUMN_WIDTH: f32 = 400.0;
 const PAD: f32 = 20.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,9 @@ pub enum Hit {
     SoundReset,
     Folder,
     Sync,
+    /// Edit the action at this index.
+    Action(usize),
+    NewAction,
     Close,
     Card,
     Outside,
@@ -42,17 +46,19 @@ pub struct Layout {
     pub card: Rect,
     title_y: f32,
     close: Rect,
-    theme_label_y: f32,
+    /// Section labels: x, y, text.
+    labels: Vec<(f32, f32, &'static str)>,
+    /// Width of one column, for the labels.
+    col_w: f32,
     themes: Vec<Rect>,
-    font_label_y: f32,
     minus: Rect,
     value: Rect,
     plus: Rect,
-    folder_label_y: f32,
     folder: Rect,
-    sync_label_y: f32,
     sync: Rect,
-    bg_label_y: f32,
+    /// One row per action, then the "New action" row.
+    actions: Vec<Rect>,
+    new_action: Rect,
     animate: Rect,
     smooth: Rect,
     color_fade: Rect,
@@ -75,82 +81,117 @@ pub struct Layout {
     pub max_scroll: f32,
 }
 
+/// Sections in reading order; the columns take them in this order.
+const SECTIONS: [&str; 9] = ["Theme", "Font size", "Claude folder", "Sync conversations", "Actions", "Appearance", "Sound", "Typing", "General"];
+
 impl Layout {
-    pub fn new(w: f32, h: f32, s: f32, cell_h: f32, theme_count: usize, scroll: f32) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(w: f32, h: f32, s: f32, cell_w: f32, cell_h: f32, theme_count: usize, action_count: usize, scroll: f32) -> Self {
         let margin = (MARGIN * s).round();
         let pad = (PAD * s).round();
         let inner = (INNER * s).round();
         let gap = (GAP * s).round();
         let section = (SECTION * s).round();
-        let card_w = (CARD_WIDTH * s).min(w - 2.0 * margin).round();
-        let content_w = card_w - 2.0 * pad;
+        let col_gap = (28.0 * s).round();
         let row_h = 2.0 * cell_h + 2.0 * (8.0 * s).round();
         let control_h = cell_h + 2.0 * (8.0 * s).round();
+        // As many columns of COLUMN_WIDTH as the window holds, up to three; one narrower column below that.
+        // Wide enough for the longest toggle label (40 cells) and its switch at any font size.
+        let col_target = (COLUMN_WIDTH * s).max(48.0 * cell_w + 2.0 * inner).round();
+        let room = w - 2.0 * margin - 2.0 * pad;
+        let ncol = (((room + col_gap) / (col_target + col_gap)).floor() as usize).clamp(1, 3);
+        let col_w = if ncol == 1 { col_target.min(room).max(cell_h * 8.0) } else { col_target };
+        let card_w = (ncol as f32 * col_w + (ncol - 1) as f32 * col_gap + 2.0 * pad).round();
 
-        // Lay out top-down from y = 0, then shift the whole card to the center.
-        let mut y = pad;
-        let title_y = y;
-        y += cell_h + section;
-        let theme_label_y = y;
-        y += cell_h + gap;
-        let mut themes = Vec::with_capacity(theme_count);
-        for _ in 0..theme_count {
-            themes.push([pad, y, content_w, row_h]);
-            y += row_h + gap;
+        let rows = |k: usize| k as f32 * control_h + k.saturating_sub(1) as f32 * gap;
+        let heights = [
+            theme_count as f32 * (row_h + gap) - gap,
+            control_h,
+            control_h,
+            control_h,
+            rows(action_count + 1),
+            rows(4),
+            rows(4),
+            rows(4),
+            rows(3),
+        ];
+        let block = |i: usize| cell_h + gap + heights[i];
+        // Columns of about equal height, sections kept in order.
+        let total: f32 = (0..SECTIONS.len()).map(|i| block(i) + section).sum::<f32>() - section;
+        let target = total / ncol as f32;
+        let mut col_of = [0usize; SECTIONS.len()];
+        let (mut col, mut acc) = (0usize, 0.0f32);
+        for (i, c) in col_of.iter_mut().enumerate() {
+            if acc > 0.0 && acc + block(i) * 0.5 > target && col + 1 < ncol {
+                col += 1;
+                acc = 0.0;
+            }
+            *c = col;
+            acc += block(i) + section;
         }
-        y += section - gap;
-        let font_label_y = y;
-        y += cell_h + gap;
-        let button_w = (control_h * 1.4).round();
-        let minus = [pad, y, button_w, control_h];
-        let value = [pad + button_w + gap, y, (cell_h * 4.0).round(), control_h];
-        let plus = [value[0] + value[2] + gap, y, button_w, control_h];
-        y += control_h + section;
-        let folder_label_y = y;
-        y += cell_h + gap;
-        let folder = [pad, y, content_w, control_h];
-        y += control_h + section;
-        let sync_label_y = y;
-        y += cell_h + gap;
-        let sync = [pad, y, content_w, control_h];
-        y += control_h + section;
-        let bg_label_y = y;
-        y += cell_h + gap;
-        let animate = [pad, y, content_w, control_h];
-        y += control_h + gap;
-        let smooth = [pad, y, content_w, control_h];
-        y += control_h + gap;
-        let color_fade = [pad, y, content_w, control_h];
-        y += control_h + gap;
-        let cleartype = [pad, y, content_w, control_h];
-        y += control_h + gap;
-        let sound = [pad, y, content_w, control_h];
-        y += control_h + gap;
-        let sound_all = [pad, y, content_w, control_h];
-        y += control_h + gap;
-        let sound_focus = [pad, y, content_w, control_h];
-        y += control_h + gap;
-        let sound_file = [pad, y, content_w, control_h];
-        let sound_reset = [pad + content_w - control_h, y, control_h, control_h];
-        y += control_h + gap;
-        let usage = [pad, y, content_w, control_h];
-        y += control_h + gap;
-        let type_glow = [pad, y, content_w, control_h];
-        y += control_h + gap;
-        let erase_fade = [pad, y, content_w, control_h];
-        y += control_h + gap;
-        let type_white = [pad, y, content_w, control_h];
-        y += control_h + gap;
-        let type_color = [pad, y, content_w, control_h];
-        y += control_h + gap;
-        let viewer = [pad, y, content_w, control_h];
-        y += control_h + gap;
-        let auto_update = [pad, y, content_w, control_h];
-        y += control_h + section;
-        let footer_y = y;
-        y += cell_h + pad;
 
-        let full_h = y;
+        let title_y = pad;
+        let top = pad + cell_h + section;
+        let mut ys = vec![top; ncol];
+        let mut labels = Vec::with_capacity(SECTIONS.len());
+        let zero = [0.0; 4];
+        let mut themes = Vec::with_capacity(theme_count);
+        let (mut minus, mut value, mut plus, mut folder, mut sync) = (zero, zero, zero, zero, zero);
+        let mut actions = Vec::with_capacity(action_count);
+        let mut new_action = zero;
+        let mut toggles = [zero; 15];
+        for (i, &c) in col_of.iter().enumerate() {
+            let x = pad + c as f32 * (col_w + col_gap);
+            let mut y = ys[c];
+            labels.push((x, y, SECTIONS[i]));
+            y += cell_h + gap;
+            let line = |y: &mut f32| {
+                let r = [x, *y, col_w, control_h];
+                *y += control_h + gap;
+                r
+            };
+            match i {
+                0 => {
+                    for _ in 0..theme_count {
+                        themes.push([x, y, col_w, row_h]);
+                        y += row_h + gap;
+                    }
+                }
+                1 => {
+                    let button_w = (control_h * 1.4).round();
+                    minus = [x, y, button_w, control_h];
+                    value = [x + button_w + gap, y, (cell_h * 4.0).round(), control_h];
+                    plus = [value[0] + value[2] + gap, y, button_w, control_h];
+                    y += control_h + gap;
+                }
+                2 => folder = line(&mut y),
+                3 => sync = line(&mut y),
+                4 => {
+                    for _ in 0..action_count {
+                        actions.push(line(&mut y));
+                    }
+                    new_action = line(&mut y);
+                }
+                _ => {
+                    let first = match i {
+                        5 => 0,
+                        6 => 4,
+                        7 => 8,
+                        _ => 12,
+                    };
+                    let count = if i == 8 { 3 } else { 4 };
+                    for t in &mut toggles[first..first + count] {
+                        *t = line(&mut y);
+                    }
+                }
+            }
+            ys[c] = y - gap + section;
+        }
+        let [animate, smooth, color_fade, cleartype, sound, sound_all, sound_focus, sound_file, type_glow, erase_fade, type_white, type_color, usage, viewer, auto_update] = toggles;
+        let sound_reset = [sound_file[0] + sound_file[2] - control_h, sound_file[1], control_h, control_h];
+        let footer_y = ys.iter().copied().fold(top, f32::max);
+        let full_h = footer_y + cell_h + pad;
+
         let card_h = full_h.min(h - 2.0 * margin).max(cell_h * 4.0);
         let max_scroll = (full_h - card_h).max(0.0);
         let scroll = scroll.clamp(0.0, max_scroll).round();
@@ -165,17 +206,16 @@ impl Layout {
             card: [ox, card_y, card_w, card_h],
             title_y: title_y + oy,
             close: [ox + card_w - pad - cell_h, oy + title_y, cell_h, cell_h],
-            theme_label_y: theme_label_y + oy,
+            labels: labels.into_iter().map(|(x, y, t)| (x + ox, y + oy, t)).collect(),
+            col_w,
             themes: themes.into_iter().map(shift).collect(),
-            font_label_y: font_label_y + oy,
             minus: shift(minus),
             value: shift(value),
             plus: shift(plus),
-            folder_label_y: folder_label_y + oy,
             folder: shift(folder),
-            sync_label_y: sync_label_y + oy,
             sync: shift(sync),
-            bg_label_y: bg_label_y + oy,
+            actions: actions.into_iter().map(shift).collect(),
+            new_action: shift(new_action),
             animate: shift(animate),
             smooth: shift(smooth),
             color_fade: shift(color_fade),
@@ -196,6 +236,19 @@ impl Layout {
             scroll,
             max_scroll,
         }
+    }
+
+    /// Every control rect, for the layout tests.
+    #[cfg(test)]
+    fn controls(&self) -> Vec<Rect> {
+        let mut v = self.themes.clone();
+        v.extend(self.actions.iter().copied());
+        v.extend([
+            self.minus, self.value, self.plus, self.folder, self.sync, self.new_action, self.animate, self.smooth, self.color_fade,
+            self.cleartype, self.sound, self.sound_all, self.sound_focus, self.sound_file, self.usage, self.type_glow, self.erase_fade,
+            self.type_white, self.type_color, self.viewer, self.auto_update,
+        ]);
+        v
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Hit {
@@ -271,6 +324,12 @@ impl Layout {
         if inside(self.sync, x, y) {
             return Hit::Sync;
         }
+        if let Some(i) = self.actions.iter().position(|r| inside(*r, x, y)) {
+            return Hit::Action(i);
+        }
+        if inside(self.new_action, x, y) {
+            return Hit::NewAction;
+        }
         Hit::Card
     }
 
@@ -278,7 +337,8 @@ impl Layout {
     fn color_track(&self) -> Rect {
         let a = self.type_color;
         let h = (4.0 * self.s).round().max(3.0);
-        [a[0] + (a[2] * 0.5).round(), a[1] + ((a[3] - h) * 0.5).round(), (a[2] * 0.5).round() - 2.0 * self.inner, h]
+        let w = (a[2] * 0.4).round();
+        [a[0] + a[2] - self.inner - w, a[1] + ((a[3] - h) * 0.5).round(), w, h]
     }
 
     /// Slider value under the mouse x, 0 to 1.
@@ -315,6 +375,8 @@ pub struct View {
     pub folder: String,
     /// Signed-in sync account ("user@host"), empty when signed out.
     pub sync: String,
+    /// Name, color and a short summary of each action.
+    pub actions: Vec<(String, [f32; 4], String)>,
     pub hover: Option<Hit>,
     pub accent: [f32; 4],
 }
@@ -328,7 +390,7 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, themes: &[Theme], 
     let (cw, ch) = (glyphs.cell_w, glyphs.cell_h);
     let radius = (RADIUS * s).round();
     let hot = |h: Hit| v.hover == Some(h);
-    let label_w = l.card[2] - 2.0 * (l.pad_x() - l.card[0]);
+    let label_w = l.col_w;
 
     // Dim the whole window, then a card with a thin ring.
     out.push(rect([0.0, 0.0, screen[0], screen[1]], [0.0, 0.0, 0.0, 0.45]));
@@ -343,21 +405,14 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, themes: &[Theme], 
     let content_start = out.len();
 
     text(out, glyphs, l.pad_x(), l.title_y, "Settings", fg, label_w, STYLE_BOLD);
+    for &(x, y, label) in &l.labels {
+        text(out, glyphs, x, y, label, alpha(fg, 0.45), label_w, STYLE_SMALL);
+    }
     if hot(Hit::Close) {
         out.push(rounded(l.close, (5.0 * s).round(), alpha(fg, 0.10)));
     }
     text_centered(out, glyphs, l.close, l.close[1], "×", if hot(Hit::Close) { fg } else { dim }, 0);
 
-    text(
-        out,
-        glyphs,
-        l.pad_x(),
-        l.theme_label_y,
-        "Theme",
-        alpha(fg, 0.45),
-        label_w,
-        STYLE_SMALL,
-    );
     for (i, r) in l.themes.iter().enumerate() {
         let t = &themes[i];
         let selected = i == v.theme;
@@ -423,16 +478,6 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, themes: &[Theme], 
         }
     }
 
-    text(
-        out,
-        glyphs,
-        l.pad_x(),
-        l.font_label_y,
-        "Font size",
-        alpha(fg, 0.45),
-        label_w,
-        STYLE_SMALL,
-    );
     for (r, label, h) in [(l.minus, "−", Hit::FontMinus), (l.plus, "+", Hit::FontPlus)] {
         out.push(rounded(r, radius, alpha(fg, if hot(h) { 0.16 } else { 0.08 })));
         text_centered(out, glyphs, r, r[1] + ((r[3] - ch) * 0.5).round(), label, fg, STYLE_BOLD);
@@ -440,26 +485,6 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, themes: &[Theme], 
     let value = format!("{} pt", v.font_pt.round());
     text_centered(out, glyphs, l.value, l.value[1] + ((l.value[3] - ch) * 0.5).round(), &value, fg, 0);
 
-    text(
-        out,
-        glyphs,
-        l.pad_x(),
-        l.bg_label_y,
-        "Options",
-        alpha(fg, 0.45),
-        label_w,
-        STYLE_SMALL,
-    );
-    text(
-        out,
-        glyphs,
-        l.pad_x(),
-        l.folder_label_y,
-        "Claude folder",
-        alpha(fg, 0.45),
-        label_w,
-        STYLE_SMALL,
-    );
     let f = l.folder;
     out.push(rounded(f, radius, alpha(fg, if hot(Hit::Folder) { 0.12 } else { 0.06 })));
     let fy = f[1] + ((f[3] - ch) * 0.5).round();
@@ -480,7 +505,6 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, themes: &[Theme], 
         STYLE_BOLD,
     );
 
-    text(out, glyphs, l.pad_x(), l.sync_label_y, "Sync conversations", alpha(fg, 0.45), label_w, STYLE_SMALL);
     let r = l.sync;
     out.push(rounded(r, radius, alpha(fg, if hot(Hit::Sync) { 0.12 } else { 0.06 })));
     let ry = r[1] + ((r[3] - ch) * 0.5).round();
@@ -490,6 +514,31 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, themes: &[Theme], 
     let account_color = if v.sync.is_empty() { dim } else { fg };
     text(out, glyphs, r[0] + l.inner, ry, account, account_color, room, 0);
     text(out, glyphs, r[0] + r[2] - l.inner - action_w, ry, action, v.accent, action_w, STYLE_BOLD);
+
+    // Actions: a color dot, the name, a dim summary; then the "New action" row.
+    for (r, (name, color, summary)) in l.actions.iter().zip(&v.actions) {
+        let i = l.actions.iter().position(|x| x == r).unwrap_or(0);
+        if hot(Hit::Action(i)) {
+            out.push(rounded(*r, radius, alpha(fg, 0.06)));
+        }
+        let ty = r[1] + ((r[3] - ch) * 0.5).round();
+        let dot = (ch * 0.22).round();
+        out.push(rounded([r[0] + l.inner, r[1] + r[3] * 0.5 - dot, 2.0 * dot, 2.0 * dot], dot, *color));
+        let nx = r[0] + l.inner + 2.0 * dot + l.inner;
+        let edit = "Edit";
+        let edit_w = crate::ui::text_width(glyphs, edit);
+        let name_end = text(out, glyphs, nx, ty, name, fg, r[0] + r[2] - nx - edit_w - 2.0 * l.inner, 0);
+        let sx = name_end + 2.0 * cw;
+        let room = r[0] + r[2] - edit_w - 2.0 * l.inner - sx;
+        if room > 4.0 * cw {
+            text(out, glyphs, sx, ty, &crate::ui::tail_fit(glyphs, summary, room), dim, room, 0);
+        }
+        text(out, glyphs, r[0] + r[2] - l.inner - edit_w, ty, edit, if hot(Hit::Action(i)) { v.accent } else { dim }, edit_w, STYLE_BOLD);
+    }
+    let r = l.new_action;
+    out.push(rounded(r, radius, alpha(fg, if hot(Hit::NewAction) { 0.12 } else { 0.06 })));
+    let ty = r[1] + ((r[3] - ch) * 0.5).round();
+    text(out, glyphs, r[0] + l.inner, ty, "+ New action", v.accent, r[2] - 2.0 * l.inner, STYLE_BOLD);
 
     toggle_row(
         out,
@@ -645,7 +694,7 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, themes: &[Theme], 
     }
     let t = l.color_track();
     let ty = a[1] + ((a[3] - ch) * 0.5).round();
-    let label = format!("Typing effect intensity  {}%", (v.type_color * 100.0).round());
+    let label = format!("Typing effect  {}%", (v.type_color * 100.0).round());
     text(out, glyphs, a[0] + l.inner, ty, &label, fg, t[0] - a[0] - 2.0 * l.inner, 0);
     out.push(rounded(t, t[3] * 0.5, alpha(fg, 0.18)));
     let fill = (t[2] * v.type_color).round();
@@ -733,14 +782,38 @@ mod tests {
 
     #[test]
     fn card_fits_a_short_window_and_scrolls() {
-        let l = Layout::new(1280.0, 600.0, 1.0, 20.0, 5, 0.0);
+        let l = Layout::new(600.0, 600.0, 1.0, 8.0, 20.0, 5, 2, 0.0);
         assert!(l.card[1] >= 0.0 && l.card[1] + l.card[3] <= 600.0);
         assert!(l.max_scroll > 0.0);
-        // Scrolled to the end, the last toggle sits inside the card.
-        let end = Layout::new(1280.0, 600.0, 1.0, 20.0, 5, 1e9);
+        // Scrolled to the end, the last control sits inside the card.
+        let end = Layout::new(600.0, 600.0, 1.0, 8.0, 20.0, 5, 2, 1e9);
         assert_eq!(end.scroll, end.max_scroll);
-        assert!(end.auto_update[1] + end.auto_update[3] <= end.card[1] + end.card[3]);
+        let bottom = end.controls().iter().map(|r| r[1] + r[3]).fold(0.0, f32::max);
+        assert!(bottom <= end.card[1] + end.card[3]);
         // A tall window shows everything without scrolling.
-        assert_eq!(Layout::new(1280.0, 2000.0, 1.0, 20.0, 5, 50.0).max_scroll, 0.0);
+        assert_eq!(Layout::new(600.0, 3000.0, 1.0, 8.0, 20.0, 5, 2, 50.0).max_scroll, 0.0);
+    }
+
+    #[test]
+    fn columns_hold_every_control_without_overlap() {
+        for (w, cols) in [(500.0, 1), (1000.0, 2), (1600.0, 3), (3000.0, 3)] {
+            for actions in [0, 3] {
+                let l = Layout::new(w, 4000.0, 1.0, 8.0, 20.0, 5, actions, 0.0);
+                let c = l.card;
+                let xs: std::collections::BTreeSet<i32> = l.labels.iter().map(|(x, _, _)| *x as i32).collect();
+                assert_eq!(xs.len(), cols, "columns at width {w}");
+                assert!(c[0] >= 0.0 && c[0] + c[2] <= w);
+                let rects = l.controls();
+                for r in &rects {
+                    assert!(r[0] >= c[0] && r[0] + r[2] <= c[0] + c[2] && r[1] >= c[1] && r[1] + r[3] <= c[1] + c[3], "{r:?} outside {c:?}");
+                }
+                for (i, a) in rects.iter().enumerate() {
+                    for b in &rects[i + 1..] {
+                        let overlap = a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
+                        assert!(!overlap, "{a:?} overlaps {b:?} at width {w}");
+                    }
+                }
+            }
+        }
     }
 }

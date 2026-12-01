@@ -22,6 +22,12 @@ pub enum UserEvent {
     Sync(crate::sync::SyncEvent),
     /// Sign-in form of the sync.
     SyncForm(crate::sync_form::Msg),
+    /// Editor of an action.
+    ActionForm(crate::action_form::Msg),
+    /// Enter after an action typed its command into this tab.
+    ActionEnter(u64),
+    /// A form page finished loading: it can be shown.
+    FormLoaded,
 }
 
 /// Tags every terminal event with the id of the session that produced it.

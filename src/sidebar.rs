@@ -26,6 +26,10 @@ pub enum Hit {
     Approve(usize),
     Settings,
     Resize,
+    /// An action chip above the settings button.
+    Action(usize),
+    /// The "+" chip: a new action.
+    AddAction,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -105,6 +109,8 @@ pub struct Layout {
     inner: f32,
     button: Rect,
     settings: Rect,
+    /// One chip per action, then the "+" chip last.
+    chips: Vec<Rect>,
     label_y: f32,
     /// One rect per row; `Some(tab index)` for session rows, and whether the row shows the approve check.
     rows: Vec<(Option<usize>, Rect, bool)>,
@@ -117,7 +123,9 @@ pub struct Layout {
 }
 
 impl Layout {
-    pub fn new(visible: bool, logical_width: f32, height: f32, s: f32, cell_h: f32, rows: &[Row], scroll: f32) -> Self {
+    /// `chips`: label widths in px of the action chips, then of the "+" chip.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(visible: bool, logical_width: f32, height: f32, s: f32, cell_h: f32, rows: &[Row], chips: &[f32], scroll: f32) -> Self {
         let width = if visible {
             (logical_width.clamp(MIN_WIDTH, MAX_WIDTH) * s).round()
         } else {
@@ -136,7 +144,25 @@ impl Layout {
         let label_y = margin + button_h + section;
         let item_h = cell_h + 2.0 * inner;
         let list_top = label_y + cell_h + gap;
-        let list_bottom = settings[1] - section;
+        // Action chips wrap left to right in a block that ends one gap above the settings button.
+        let chip_h = cell_h + 2.0 * (5.0 * s).round();
+        let chip_pad = (10.0 * s).round();
+        let mut chip_rects: Vec<Rect> = Vec::with_capacity(chips.len());
+        let (mut cx, mut cy) = (0.0f32, 0.0f32);
+        for w in chips {
+            let w = (w + 2.0 * chip_pad).min(full_w).round();
+            if cx > 0.0 && cx + w > full_w {
+                cx = 0.0;
+                cy += chip_h + gap;
+            }
+            chip_rects.push([left + cx, cy, w, chip_h]);
+            cx += w + gap;
+        }
+        let chips_top = if chip_rects.is_empty() { settings[1] } else { settings[1] - gap - (cy + chip_h) };
+        for r in &mut chip_rects {
+            r[1] += chips_top;
+        }
+        let list_bottom = chips_top - section;
         let mut y = list_top - scroll;
         let mut in_group = false;
         let mut rects = Vec::with_capacity(rows.len());
@@ -165,6 +191,7 @@ impl Layout {
             inner,
             button,
             settings,
+            chips: chip_rects,
             label_y,
             rows: rects,
             icon: cell_h,
@@ -223,6 +250,9 @@ impl Layout {
         }
         if inside(self.settings, x, y) {
             return Some(Hit::Settings);
+        }
+        if let Some(i) = self.chips.iter().position(|r| inside(*r, x, y)) {
+            return Some(if i + 1 == self.chips.len() { Hit::AddAction } else { Hit::Action(i) });
         }
         if y < self.list_top || y >= self.list_bottom {
             return None;
@@ -365,7 +395,18 @@ fn tail(glyphs: &GlyphCache, s: &str, max_w: f32) -> String {
 }
 
 /// Returns the instance range of the scrolling list, to draw under the list scissor.
-pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, theme: &Theme, l: &Layout, rows: &[Row], d: &DrawState) -> (usize, usize) {
+/// `actions`: name and color of each action chip; the "+" chip shows `add_label`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw(
+    out: &mut Vec<Instance>,
+    glyphs: &mut GlyphCache,
+    theme: &Theme,
+    l: &Layout,
+    rows: &[Row],
+    actions: &[(&str, [f32; 4])],
+    add_label: &str,
+    d: &DrawState,
+) -> (usize, usize) {
     if l.width <= 0.0 {
         return (0, 0);
     }
@@ -560,6 +601,21 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, theme: &Theme, l: 
             w * 0.5,
             alpha(fg, 0.18),
         ));
+    }
+
+    // Action chips: the action color as a tint, the name in the text color.
+    for (i, r) in l.chips.iter().enumerate() {
+        let (label, color, hit) = match actions.get(i) {
+            Some((name, color)) => (*name, *color, Hit::Action(i)),
+            None => (add_label, fg, Hit::AddAction),
+        };
+        let hot = d.hover == Some(hit);
+        let fill = if hit == Hit::AddAction { alpha(fg, if hot { 0.12 } else { 0.05 }) } else { alpha(color, if hot { 0.36 } else { 0.22 }) };
+        out.push(rounded(*r, (r[3] * 0.5).round(), fill));
+        let pad = (10.0 * s).round();
+        let ty = r[1] + ((r[3] - ch) * 0.5).round();
+        let fg_chip = if hit == Hit::AddAction { alpha(fg, if hot { 0.9 } else { 0.55 }) } else { fg };
+        text(out, glyphs, r[0] + pad, ty, label, fg_chip, r[2] - 2.0 * pad, 0);
     }
 
     let hot = d.hover == Some(Hit::Settings) || d.settings_open;
