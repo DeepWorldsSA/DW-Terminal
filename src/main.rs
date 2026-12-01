@@ -2367,7 +2367,11 @@ impl State {
             let (x0, x1) = (cx(t.top, t.left) + (0.5 * cw).round(), cx(t.top, t.right) + (0.5 * cw).round());
             // Box tables: the card runs between the middles of the borders. Markdown has no borders:
             // the card takes half a row around the text.
-            let (y0, y1) = if t.markdown { (ry(t.top) - half, ry(t.bottom) + ch + half) } else { (ry(t.top) + half, ry(t.bottom) + half) };
+            let (y0, y1) = if t.markdown {
+                (ry(t.top) - half, ry(t.bottom) + ch + half)
+            } else {
+                (ry(t.top) + half, ry(t.bottom) + if t.open { ch } else { half })
+            };
             let inset = (4.0 * s).round();
             self.term_instances.push(ui::rounded([x0, y0, x1 - x0, y1 - y0], (8.0 * s).round(), ui::alpha(fg_default, 0.035)));
             for (a, b) in t.rows.iter().skip(1).step_by(2) {

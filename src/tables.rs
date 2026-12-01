@@ -17,6 +17,8 @@ pub struct Table {
     pub rows: Vec<(usize, usize)>,
     /// Raw Markdown ("| a | b |" over "|---|---|"): `top` and `bottom` are the first and last text rows.
     pub markdown: bool,
+    /// Cut off at the bottom of the view: `bottom` is its last content row, not a border.
+    pub open: bool,
 }
 
 fn ch(row: &[Cell], i: usize) -> char {
@@ -82,9 +84,25 @@ pub fn tables(rows: &[Vec<Cell>]) -> Vec<Table> {
             }
             i += 1;
         }
+        // Claude cuts a long table at the bottom of the view: keep it a card when the header is complete.
+        let mut open = false;
+        if bottom.is_none() && header.is_some() {
+            // A separator drawn short is the last row of the table.
+            let cut = i < rows.len()
+                && ch(&rows[i], left) == '├'
+                && span(&rows[i]).is_some_and(|(a, b)| a == left && (a..=b).all(|c| matches!(ch(&rows[i], c), '─' | '━' | '├' | '┼')));
+            let end = if cut { i } else { i - 1 };
+            if let Some(s) = start {
+                groups.push((s, i - 1));
+                bottom = Some(end);
+                open = !cut;
+            } else if !groups.is_empty() {
+                bottom = Some(end);
+            }
+        }
         match (bottom, header) {
             (Some(bottom), Some(header)) => {
-                out.push(Table { top: r, bottom, left, right, seps, header, rows: groups, markdown: false });
+                out.push(Table { top: r, bottom, left, right, seps, header, rows: groups, markdown: false, open });
                 r = bottom + 1;
             }
             // A box without a header separator is a drawing, not a table.
@@ -124,7 +142,7 @@ fn markdown_tables(rows: &[Vec<Cell>]) -> Vec<Table> {
             r += 1;
             continue;
         };
-        out.push(Table { top: r, bottom: last, left, right, seps, header: (r, r), rows: body.iter().map(|&i| (i, i)).collect(), markdown: true });
+        out.push(Table { top: r, bottom: last, left, right, seps, header: (r, r), rows: body.iter().map(|&i| (i, i)).collect(), markdown: true, open: false });
         r = last + 1;
     }
     out
@@ -187,6 +205,35 @@ mod tests {
         assert_eq!(t.rows, vec![(2, 2), (3, 3)]);
         // A pipe line without a separator row is not a table.
         assert!(tables(&grid(&["| a | b |", "| c | d |"])).is_empty());
+    }
+
+    #[test]
+    fn cut_table() {
+        let g = grid(&[
+            "  ┌────────┬───────┐",
+            "  │ Mesure │ Écart │",
+            "  ├────────┼───────┤",
+            "  │ Downs  │ 0 %   │",
+            "  ├────────┼───────┤",
+            "  │ Kills  │ -1 %  │",
+        ]);
+        let t = tables(&g);
+        assert_eq!(t.len(), 1);
+        assert!(t[0].open);
+        assert_eq!((t[0].bottom, t[0].rows.clone()), (5, vec![(3, 3), (5, 5)]));
+        // Cut on a separator drawn short: it ends the table.
+        let g = grid(&[
+            "  ┌────────┬───────┐",
+            "  │ Mesure │ Écart │",
+            "  ├────────┼───────┤",
+            "  │ Downs  │ 0 %   │",
+            "  ├────────┼──",
+            "esc interrupt",
+        ]);
+        let t = tables(&g);
+        assert_eq!(t.len(), 1);
+        assert!(!t[0].open);
+        assert_eq!((t[0].bottom, t[0].rows.clone()), (4, vec![(3, 3)]));
     }
 
     #[test]
