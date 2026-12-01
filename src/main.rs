@@ -3008,9 +3008,9 @@ impl App {
         if finished && !st.focused {
             st.window
                 .request_user_attention(Some(winit::window::UserAttentionType::Informational));
-            if self.config.sound && !(self.config.sound_wait_all && running) {
-                sound::play_done(self.config.done_sound.as_deref());
-            }
+        }
+        if finished && (!st.focused || self.config.sound_focused) && self.config.sound && !(self.config.sound_wait_all && running) {
+            sound::play_done(self.config.done_sound.as_deref());
         }
 
         let (w, h) = st.renderer.size();
@@ -3150,6 +3150,7 @@ impl App {
                 cleartype: self.config.cleartype,
                 sound: self.config.sound,
                 sound_wait_all: self.config.sound_wait_all,
+                sound_focused: self.config.sound_focused,
                 auto_update: self.config.auto_update,
                 usage: self.config.usage,
                 type_glow: self.config.type_glow,
@@ -4220,6 +4221,11 @@ impl ApplicationHandler<UserEvent> for App {
                         settings::Hit::SoundWaitAll => {
                             self.config.sound_wait_all = !self.config.sound_wait_all;
                             config::save("sound_wait_all", if self.config.sound_wait_all { "true" } else { "false" });
+                            st.window.request_redraw();
+                        }
+                        settings::Hit::SoundFocused => {
+                            self.config.sound_focused = !self.config.sound_focused;
+                            config::save("sound_focused", if self.config.sound_focused { "true" } else { "false" });
                             st.window.request_redraw();
                         }
                         settings::Hit::ClearType => {

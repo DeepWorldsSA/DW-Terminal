@@ -10,6 +10,8 @@ pub struct Config {
     pub color_fade: bool,
     pub sound: bool,
     pub sound_wait_all: bool,
+    /// The completion sound also plays while the window has the focus.
+    pub sound_focused: bool,
     /// Installs new releases from GitHub in the background.
     pub auto_update: bool,
     /// Plan usage chip in the mode bar, read from the Claude account.
@@ -50,6 +52,7 @@ smooth_scroll = true
 color_fade = true
 sound = true
 sound_wait_all = false
+sound_focused = false
 auto_update = true
 usage = true
 type_glow = true
@@ -82,6 +85,7 @@ pub fn load() -> Config {
         color_fade: true,
         sound: true,
         sound_wait_all: false,
+        sound_focused: false,
         auto_update: true,
         usage: true,
         type_glow: true,
@@ -121,6 +125,7 @@ pub fn load() -> Config {
             "color_fade" => cfg.color_fade = value != "false",
             "sound" => cfg.sound = value != "false",
             "sound_wait_all" => cfg.sound_wait_all = value == "true",
+            "sound_focused" => cfg.sound_focused = value == "true",
             "auto_update" => cfg.auto_update = value != "false",
             "usage" => cfg.usage = value != "false",
             "type_glow" => cfg.type_glow = value != "false",

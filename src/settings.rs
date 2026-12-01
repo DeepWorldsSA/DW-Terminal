@@ -18,6 +18,7 @@ pub enum Hit {
     ClearType,
     Sound,
     SoundWaitAll,
+    SoundFocused,
     AutoUpdate,
     Usage,
     TypeGlow,
@@ -58,6 +59,7 @@ pub struct Layout {
     cleartype: Rect,
     sound: Rect,
     sound_all: Rect,
+    sound_focus: Rect,
     sound_file: Rect,
     sound_reset: Rect,
     usage: Rect,
@@ -126,6 +128,8 @@ impl Layout {
         y += control_h + gap;
         let sound_all = [pad, y, content_w, control_h];
         y += control_h + gap;
+        let sound_focus = [pad, y, content_w, control_h];
+        y += control_h + gap;
         let sound_file = [pad, y, content_w, control_h];
         let sound_reset = [pad + content_w - control_h, y, control_h, control_h];
         y += control_h + gap;
@@ -178,6 +182,7 @@ impl Layout {
             cleartype: shift(cleartype),
             sound: shift(sound),
             sound_all: shift(sound_all),
+            sound_focus: shift(sound_focus),
             sound_file: shift(sound_file),
             sound_reset: shift(sound_reset),
             usage: shift(usage),
@@ -226,6 +231,9 @@ impl Layout {
         }
         if inside(self.sound_all, x, y) {
             return Hit::SoundWaitAll;
+        }
+        if inside(self.sound_focus, x, y) {
+            return Hit::SoundFocused;
         }
         if inside(self.sound_reset, x, y) {
             return Hit::SoundReset;
@@ -293,6 +301,7 @@ pub struct View {
     pub cleartype: bool,
     pub sound: bool,
     pub sound_wait_all: bool,
+    pub sound_focused: bool,
     pub auto_update: bool,
     pub usage: bool,
     pub type_glow: bool,
@@ -546,6 +555,17 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, themes: &[Theme], 
         "Sound only when all tasks are done",
         v.sound_wait_all,
         hot(Hit::SoundWaitAll),
+        v.accent,
+        fg,
+    );
+    toggle_row(
+        out,
+        glyphs,
+        l,
+        l.sound_focus,
+        "Sound even when the window has the focus",
+        v.sound_focused,
+        hot(Hit::SoundFocused),
         v.accent,
         fg,
     );
