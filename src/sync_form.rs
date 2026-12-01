@@ -143,7 +143,7 @@ button:disabled { opacity: .5; cursor: default; }
 <label for="user">Username</label><input id="user" spellcheck="false">
 <label for="pw">Password</label><input id="pw" type="password" autocomplete="off">
 <label for="invite">Invite code</label><input id="invite" spellcheck="false">
-<div class="hint">Empty to sign in. Filled to create the account.</div>
+<div class="hint">First sign-in: paste the invite code and choose a new password. Later: leave it empty.</div>
 <label for="device">Device name</label><input id="device" spellcheck="false">
 <div id="err"></div>
 <div class="row"><button type="button" id="cancel">Cancel</button><button class="go" id="go">Sign in</button></div>

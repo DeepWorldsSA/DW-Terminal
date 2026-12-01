@@ -1310,7 +1310,7 @@ impl Worker {
         let v = reply.json();
         match reply.status {
             200 | 201 => {}
-            401 => return Err("Wrong username or password".into()),
+            401 => return Err("Wrong username or password. First sign-in? Paste your invite code".into()),
             403 => return Err("Invalid invite code or username".into()),
             429 => {
                 let wait = reply.retry.map_or(String::new(), |s| format!(" in {} min", s.div_ceil(60).max(1)));
