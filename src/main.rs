@@ -658,8 +658,13 @@ struct State {
     row_shift: Vec<(f32, usize)>,
     /// Per screen row: (first column after a chip's hidden URL, cells the text moves left).
     row_pull: Vec<Vec<(usize, usize)>>,
-    /// Per screen row: px the row moves up to space a list under it (negative).
-    row_spread: Vec<f32>,
+    /// Per screen row: drawn top in px from the grid origin, None when hidden.
+    /// Lists, popups, the prompt card and the agent list move rows: the mouse maps through this.
+    row_top: Vec<Option<f32>>,
+    /// Claude's input box on screen: (top rule, bottom rule) screen rows.
+    prompt_box: Option<(usize, usize)>,
+    /// Ctrl+A selected the whole prompt: upper bound of its chars, for a later erase.
+    prompt_all: Option<usize>,
     link_hover: Option<usize>,
     rename: Option<(usize, String)>,
     /// The whole name is selected: the next key replaces it.
@@ -1179,23 +1184,38 @@ impl State {
     }
 
     fn cell_at(&self, pos: PhysicalPosition<f64>) -> (usize, usize) {
-        let (ox, oy) = self.origin();
-        let col = ((pos.x as f32 - ox) / self.glyphs.cell_w).max(0.0) as usize;
+        let (_, oy) = self.origin();
         let y = pos.y as f32 - oy;
         let ch = self.glyphs.cell_h;
-        // Rows moved up to space a list: the row whose drawn band holds the pixel.
-        let row = match self.row_spread.iter().enumerate().find(|&(r, dy)| y < (r + 1) as f32 * ch + dy) {
-            Some((r, _)) if self.row_spread.iter().any(|d| *d != 0.0) => r,
-            _ => (y / ch).max(0.0) as usize,
-        };
-        (col.min(self.cols - 1), row.min(self.rows - 1))
+        // The visible row whose drawn band holds the pixel, else the nearest one.
+        let dist = |t: f32| if y < t { t - y } else { (y - t - ch).max(0.0) };
+        let row = self
+            .row_top
+            .iter()
+            .enumerate()
+            .filter_map(|(r, t)| t.map(|t| (r, t)))
+            .min_by(|a, b| dist(a.1).total_cmp(&dist(b.1)))
+            .map_or((y / ch).max(0.0) as usize, |(r, _)| r)
+            .min(self.rows - 1);
+        let col = self.col_at(pos.x as f32, row) as usize;
+        (col.min(self.cols - 1), row)
+    }
+
+    /// Grid column (with its fraction) under x on a screen row.
+    /// Undoes what the drawing adds: the row indent (code, messages, the prompt card) and hidden link URLs.
+    fn col_at(&self, x: f32, row: usize) -> f32 {
+        let cw = self.glyphs.cell_w;
+        let raw = ((x - self.origin().0) / cw).max(0.0);
+        let (dx, from) = self.row_shift.get(row).copied().unwrap_or((0.0, 0));
+        let col = if raw as usize >= from { (raw - dx / cw).max(from as f32) } else { raw };
+        let whole = col as usize;
+        self.row_pull.get(row).map_or(whole, |p| unpull(p, whole)) as f32 + col.fract()
     }
 
     /// Grid point (history-aware) and cell side under a pixel position.
     fn grid_point(&self, pos: PhysicalPosition<f64>) -> (Point, Side) {
         let (col, row) = self.cell_at(pos);
-        let (ox, _) = self.origin();
-        let in_cell = (pos.x as f32 - ox) / self.glyphs.cell_w - col as f32;
+        let in_cell = self.col_at(pos.x as f32, row) - col as f32;
         let side = if in_cell < 0.5 { Side::Left } else { Side::Right };
         let offset = self.session().term.lock().grid().display_offset() as i32;
         (Point::new(Line(row as i32 - offset), Column(col)), side)
@@ -1206,15 +1226,7 @@ impl State {
         if (pos.x as f32) < self.origin().0 {
             return None;
         }
-        let (_, row) = self.cell_at(pos);
-        let (dx, from) = self.row_shift.get(row).copied().unwrap_or((0.0, 0));
-        let raw = ((pos.x as f32 - self.origin().0) / self.glyphs.cell_w).max(0.0) as usize;
-        let col = if raw >= from {
-            ((pos.x as f32 - self.origin().0 - dx) / self.glyphs.cell_w).max(0.0) as usize
-        } else {
-            raw
-        };
-        let col = self.row_pull.get(row).map_or(col, |p| unpull(p, col));
+        let (col, row) = self.cell_at(pos);
         self.links.iter().position(|l| l.row == row && col >= l.start && col < l.end)
     }
 
@@ -1727,7 +1739,48 @@ impl State {
         let ty = if double { SelectionType::Semantic } else { SelectionType::Simple };
         self.session().term.lock().selection = Some(Selection::new(ty, point, side));
         self.selecting = true;
+        self.prompt_all = None;
         self.mark_dirty();
+    }
+
+    /// Text of Claude's prompt: (first point, last point, upper bound of its chars). None when empty.
+    /// Rows start with "❯ " or a 2-cell indent; dim cells are Claude's placeholder.
+    fn prompt_span(&self) -> Option<(Point, Point, usize)> {
+        let (top, bottom) = self.prompt_box?;
+        let term = self.session().term.lock();
+        let grid = term.grid();
+        if grid.display_offset() != 0 {
+            return None;
+        }
+        let cols = grid.columns();
+        let last_text = |r: usize| {
+            let row = &grid[Line(r as i32)];
+            (2..cols).rev().find(|&c| {
+                let cell = &row[Column(c)];
+                !cell.c.is_whitespace() && cell.c != '\0' && !cell.flags.contains(Flags::DIM)
+            })
+        };
+        let rows: Vec<(usize, usize)> = (top + 1..bottom).filter_map(|r| last_text(r).map(|l| (r, l))).collect();
+        let (&(first_row, _), &(last_row, last)) = (rows.first()?, rows.last()?);
+        // A long prompt scrolls inside the box: the top rule reads "↑ N more".
+        let rule: String = (0..cols).map(|c| grid[Line(top as i32)][Column(c)].c).collect();
+        let hidden: usize = rule.split('↑').nth(1).and_then(|s| s.split_whitespace().next()?.parse().ok()).unwrap_or(0);
+        let bound = rows.iter().map(|&(_, l)| l + 1).sum::<usize>() + rows.len() + hidden * (cols + 1) + 64;
+        Some((Point::new(Line(first_row as i32), Column(2)), Point::new(Line(last_row as i32), Column(last)), bound))
+    }
+
+    /// Erases Claude's prompt after Ctrl+A: caret to the end, then backspaces.
+    /// Ctrl+C or Esc would also interrupt a running Claude, so they are not used.
+    fn clear_prompt(&mut self) -> bool {
+        let Some(n) = self.prompt_all.take() else {
+            return false;
+        };
+        let right: &[u8] = if self.mode().contains(TermMode::APP_CURSOR) { b"\x1bOC" } else { b"\x1b[C" };
+        let mut bytes = right.repeat(n);
+        bytes.extend(std::iter::repeat_n(0x7f, n));
+        self.session().term.lock().selection = None;
+        self.session().write(bytes);
+        true
     }
 
     /// Selects the whole link and copies its text.
@@ -1743,6 +1796,7 @@ impl State {
             sel.update(Point::new(line, Column(end.saturating_sub(1))), Side::Right);
             term.selection = Some(sel);
         }
+        self.prompt_all = None;
         let _ = arboard::Clipboard::new().and_then(|mut c| c.set_text(text));
         self.mark_dirty();
     }
@@ -1772,12 +1826,16 @@ impl State {
                         if p.contains(' ') { format!("\"{p}\"") } else { p.to_string() }
                     })
                     .collect();
+                self.clear_prompt();
                 self.paste_text(&paths.join(" "));
                 return true;
             }
         }
         match clipboard.get_text() {
-            Ok(text) => self.paste_text(&text),
+            Ok(text) => {
+                self.clear_prompt();
+                self.paste_text(&text);
+            }
             Err(_) => self.session().write(b"\x1bv".as_slice()),
         }
         true
@@ -2682,7 +2740,14 @@ impl State {
             .collect();
         self.row_shift = shift[pad..pad + self.rows].to_vec();
         self.row_pull = pull[pad..pad + self.rows].to_vec();
-        self.row_spread = spread[pad..pad + self.rows].to_vec();
+        self.prompt_box = input.and_then(|(t, b)| (t >= pad && b < pad + self.rows).then(|| (t - pad, b - pad)));
+        // Same y as the text pass below: popups, list spacing, the prompt card and the agent lift.
+        self.row_top = (pad..pad + self.rows)
+            .map(|r| {
+                let lift = if agents.iter().any(|a| a.row == r) { lift } else { 0.0 };
+                (!row_hidden[r] && moved != Some(r)).then(|| r as f32 * ch + prompt_dy(r) + row_dy[r] - lift)
+            })
+            .collect();
 
         // Erased letters fade out in the accent where they stood, while their cell stays empty.
         for &(at, p, c) in &self.ghosts {
@@ -3381,7 +3446,9 @@ impl ApplicationHandler<UserEvent> for App {
             links: Vec::new(),
             row_shift: Vec::new(),
             row_pull: Vec::new(),
-            row_spread: Vec::new(),
+            row_top: Vec::new(),
+            prompt_box: None,
+            prompt_all: None,
             link_hover: None,
             rename: None,
             rename_selected: false,
@@ -3656,8 +3723,23 @@ impl ApplicationHandler<UserEvent> for App {
                 // Ctrl+V pastes clipboard text, else reaches the app (Claude pastes images itself).
                 if m.control_key() && !m.shift_key() && !m.alt_key() {
                     if let Key::Character(c) = &event.logical_key {
+                        // Ctrl+A selects the text of Claude's prompt (Claude itself has no selection).
+                        if c.eq_ignore_ascii_case("a") && persist::is_claude(&st.tabs[st.active].launch.program) {
+                            if let Some((a, b, n)) = st.prompt_span() {
+                                let mut sel = Selection::new(SelectionType::Simple, a, Side::Left);
+                                sel.update(b, Side::Right);
+                                st.session().term.lock().selection = Some(sel);
+                                st.prompt_all = Some(n);
+                                return st.mark_dirty();
+                            }
+                        }
                         // A terminal selection cannot be removed: cut copies it, like copy.
+                        // The prompt selected by Ctrl+A is the exception: cut erases it.
                         if (c.eq_ignore_ascii_case("c") || c.eq_ignore_ascii_case("x")) && st.copy_selection() {
+                            if c.eq_ignore_ascii_case("x") {
+                                st.clear_prompt();
+                            }
+                            st.prompt_all = None;
                             st.session().term.lock().selection = None;
                             return st.mark_dirty();
                         }
@@ -3769,6 +3851,19 @@ impl ApplicationHandler<UserEvent> for App {
                     return st.mark_dirty();
                 }
                 if let Some(bytes) = input::encode_key(&event, m, st.mode()) {
+                    // After Ctrl+A, typing replaces the prompt and an erase key clears it; other keys keep it.
+                    if st.prompt_all.is_some() {
+                        let typed = event.text.as_ref().is_some_and(|t| t.chars().any(|c| !c.is_control())) && !m.control_key() && !m.alt_key();
+                        let erase = matches!(event.logical_key, Key::Named(NamedKey::Backspace | NamedKey::Delete));
+                        if typed || erase {
+                            st.clear_prompt();
+                        }
+                        st.prompt_all = None;
+                        if erase {
+                            st.last_key = Instant::now();
+                            return st.mark_dirty();
+                        }
+                    }
                     let mut term = st.session().term.lock();
                     term.scroll_display(Scroll::Bottom);
                     term.selection = None;
