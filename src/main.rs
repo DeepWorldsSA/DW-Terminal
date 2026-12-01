@@ -1988,6 +1988,17 @@ impl State {
         for menu in &menus {
             let items: Vec<(usize, usize)> = menu.items.iter().map(|it| (it.row, it.last)).collect();
             spread_rows(&mut spread, &items, gap, 2.0 * ch);
+            // Text right above the menu (its question) gets the same air as between the items.
+            if menu.first > 0 && grid[menu.first - 1].iter().any(|c| !c.c.is_whitespace() && c.c != '\0') {
+                for d in &mut spread[..menu.first] {
+                    *d -= gap;
+                }
+            }
+        }
+        let questions: Vec<Option<(usize, usize)>> = menus.iter().map(|m| choices::question(&grid, m)).collect();
+        let mut question_row = vec![false; n];
+        for &(a, b) in questions.iter().flatten() {
+            question_row[a..=b].fill(true);
         }
         let agent_items: Vec<(usize, usize)> = agents.iter().map(|a| (a.row, a.row)).collect();
         spread_rows(&mut spread, &agent_items, gap, 2.0 * ch);
@@ -2296,10 +2307,14 @@ impl State {
             let cell_x = |r: usize, c: usize| ox + c as f32 * cw + if c >= shift[r].1 { shift[r].0 } else { 0.0 };
             let row_y = |r: usize| oy + r as f32 * ch + row_dy[r];
             let pad = (ch * 0.3).round();
-            let x0 = (cell_x(menu.first, menu.marker) - (0.5 * cw).round()).max(card_x);
+            // The question above the menu goes into the card, as its title.
+            let top = questions[m].map_or(menu.first, |q| q.0);
+            let text_col = (top..menu.first).filter_map(|r| grid[r].iter().position(|c| !c.c.is_whitespace() && c.c != '\0')).min();
+            let left = text_col.map_or(menu.marker, |c| c.min(menu.marker));
+            let x0 = (ox + left as f32 * cw - (0.5 * cw).round()).max(card_x);
             // A framed preview right of the options stays outside the card.
             let x1 = menu.right.map_or(frame_right, |c| cell_x(menu.first, c) - cw);
-            let card = [x0, row_y(menu.first) - pad, x1 - x0, row_y(menu.last) + ch - row_y(menu.first) + 2.0 * pad];
+            let card = [x0, row_y(top) - pad, x1 - x0, row_y(menu.last) + ch - row_y(top) + 2.0 * pad];
             self.term_instances.push(ui::rounded(card, (8.0 * s).round(), ui::alpha(fg_default, 0.04)));
             let sel = &menu.items[menu.selected];
             let inset = (4.0 * s).round();
@@ -2592,6 +2607,10 @@ impl State {
                 } else if !head {
                     fg_a = if on { 0.75 } else { 0.5 };
                 }
+            }
+            if question_row[row] {
+                fg = text_fg;
+                bold = true;
             }
             if queued_dim[row] {
                 fg = if c == '❯' { accent } else { text_fg };

@@ -247,6 +247,25 @@ fn find_menus(rows: &[Vec<Cell>]) -> Vec<Menu> {
     out
 }
 
+/// Rows of the question right above a menu ("Do you want to proceed?"): up to 3 text rows
+/// under a blank row, the last one ends with "?".
+pub fn question(rows: &[Vec<Cell>], m: &Menu) -> Option<(usize, usize)> {
+    let last = m.first.checked_sub(1)?;
+    let end = rows[last].iter().rposition(|c| !c.c.is_whitespace() && c.c != '\0')?;
+    if ch(&rows[last], end) != '?' {
+        return None;
+    }
+    let mut first = last;
+    while first > 0 && first_text(&rows[first - 1]).is_some() {
+        if last - first >= 2 {
+            return None;
+        }
+        first -= 1;
+    }
+    let head = ch(&rows[first], first_text(&rows[first])?);
+    (!is_header_glyph(head) && head != '←').then_some((first, last))
+}
+
 fn is_header_glyph(c: char) -> bool {
     matches!(c, '☐' | '☒' | '☑' | '✔' | '✓')
 }
