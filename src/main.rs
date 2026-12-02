@@ -47,7 +47,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::windows::WindowAttributesExtWindows;
 use winit::window::{CursorIcon, Window, WindowId};
 
@@ -690,6 +690,8 @@ struct State {
     /// Actions of this PC, and the open editor with the index it edits (None: a new action).
     actions: Vec<actions::Action>,
     action_form: Option<(action_form::Form, Option<usize>)>,
+    /// Last launched action, for the spinner on its tile.
+    action_run: Option<(usize, Instant)>,
     chrome_hover: Option<chrome::Hit>,
     last_strip_click: Instant,
     /// Session list scroll, eased toward the target for smooth wheel steps.
@@ -799,9 +801,10 @@ impl State {
             self.sidebar_width,
             h,
             self.scale(),
+            self.glyphs.cell_w,
             self.glyphs.cell_h,
             &rows,
-            &self.chip_widths(),
+            self.actions.len(),
             self.list_scroll,
         )
     }
@@ -2994,7 +2997,7 @@ impl State {
                 self.cursor_smooth[i] = self.cursor_target[i];
             }
         }
-        if self.tabs.iter().any(|t| t.flash_at.is_some_and(|a| a.elapsed().as_secs_f32() < FLASH_END)) {
+        if self.tabs.iter().any(|t| t.flash_at.is_some_and(|a| a.elapsed().as_secs_f32() < FLASH_END)) || self.launched_action().is_some() {
             moving = true;
         }
         if self.scroll_frac != 0.0 {
@@ -3135,6 +3138,7 @@ impl State {
     /// New tab: the command runs once (Claude prompt or PowerShell). Current tab: typed, then Enter.
     fn run_action(&mut self, i: usize, app: &AppCtx) {
         let Some(a) = self.actions.get(i).cloned() else { return };
+        self.action_run = Some((i, Instant::now()));
         if a.target == actions::Target::Current {
             if self.tabs.is_empty() {
                 return;
@@ -3202,19 +3206,46 @@ impl State {
         self.action_form = action_form::Form::open(&self.window, &self.proxy, action_form::rect(w, h, self.scale()), &colors, index, &action).map(|f| (f, index));
     }
 
-    /// Label widths of the action chips, then of the "+" chip.
-    fn chip_widths(&self) -> Vec<f32> {
-        self.actions
-            .iter()
-            .map(|a| ui::text_width(&self.glyphs, &a.name))
-            .chain(std::iter::once(ui::text_width(&self.glyphs, add_chip_label(&self.actions))))
-            .collect()
+    /// The action launched in the last 1.5 s: its tile shows a spinner.
+    fn launched_action(&self) -> Option<usize> {
+        self.action_run.filter(|(_, at)| at.elapsed() < Duration::from_millis(1500)).map(|(i, _)| i)
     }
 }
 
-/// The "+" chip names itself while the list is empty.
-fn add_chip_label(actions: &[actions::Action]) -> &'static str {
-    if actions.is_empty() { "+ Action" } else { "+" }
+/// Index of the action for a digit-row key, 1 to 9.
+fn action_key(key: PhysicalKey) -> Option<usize> {
+    const DIGITS: [KeyCode; 9] = [
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+        KeyCode::Digit5,
+        KeyCode::Digit6,
+        KeyCode::Digit7,
+        KeyCode::Digit8,
+        KeyCode::Digit9,
+    ];
+    let PhysicalKey::Code(code) = key else { return None };
+    DIGITS.iter().position(|d| *d == code)
+}
+
+/// Second line of an action tile: "pwsh · BL\ETL", or "claude · this tab".
+fn action_meta(a: &actions::Action) -> String {
+    let program = match a.program {
+        actions::Program::Claude => "claude",
+        actions::Program::PowerShell => "pwsh",
+    };
+    if a.target == actions::Target::Current {
+        return format!("{program} · this tab");
+    }
+    let folder = a.cwd.as_deref().map(|p| {
+        let parts: Vec<String> = p.components().rev().take(2).map(|c| c.as_os_str().to_string_lossy().trim_end_matches('\\').to_string()).collect();
+        parts.into_iter().rev().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\\")
+    });
+    match folder {
+        Some(f) if !f.is_empty() => format!("{program} · {f}"),
+        _ => program.to_string(),
+    }
 }
 
 /// "New tab · Claude · /commit-and-report", for the settings list.
@@ -3374,9 +3405,10 @@ impl App {
             st.sidebar_width,
             h,
             st.window.scale_factor() as f32,
+            st.glyphs.cell_w,
             st.glyphs.cell_h,
             &rows,
-            &st.chip_widths(),
+            st.actions.len(),
             st.list_scroll,
         );
         // Keep the scroll in range, and bring the active row into view after a switch.
@@ -3398,20 +3430,15 @@ impl App {
             settings_open: st.settings_open,
             accent: accent,
             time,
+            launched: st.launched_action(),
         };
-        let chips: Vec<(&str, [f32; 4])> =
-            st.actions.iter().map(|a| (a.name.as_str(), to_linear4(TAB_COLORS[a.color % TAB_COLORS.len()], 1.0))).collect();
-        let (list_start, list_end) = sidebar::draw(
-            &mut st.frame_instances,
-            &mut st.glyphs,
-            &self.themes[self.theme],
-            &layout,
-            &rows,
-            &chips,
-            add_chip_label(&st.actions),
-            &draw_state,
-        );
-        drop(chips);
+        let tiles: Vec<sidebar::ActionTile> = st
+            .actions
+            .iter()
+            .map(|a| sidebar::ActionTile { name: &a.name, meta: action_meta(a), color: to_linear4(TAB_COLORS[a.color % TAB_COLORS.len()], 1.0) })
+            .collect();
+        let (list_start, list_end) = sidebar::draw(&mut st.frame_instances, &mut st.glyphs, &self.themes[self.theme], &layout, &rows, &tiles, &draw_state);
+        drop(tiles);
         drop(rows);
         st.renderer.set_clip(Some((list_start as u32, list_end as u32, layout.list_clip())));
         if st.app_frac != 0.0 && st.scroll_frac == 0.0 && st.scroll_pad == 0 {
@@ -3614,7 +3641,7 @@ impl ApplicationHandler<UserEvent> for App {
 
         // The renderer is not ready yet: compute the first grid from the window size.
         let size = window.inner_size();
-        let layout = sidebar::Layout::new(true, self.config.sidebar_width, size.height as f32, scale, glyphs.cell_h, &[], &[], 0.0);
+        let layout = sidebar::Layout::new(true, self.config.sidebar_width, size.height as f32, scale, glyphs.cell_w, glyphs.cell_h, &[], 0, 0.0);
         let pad = (PADDING * scale).round();
         let cols = ((size.width as f32 - layout.width - 2.0 * pad) / glyphs.cell_w - RESERVE_COLS).floor().max(2.0) as usize;
         let rows = ((size.height as f32 - (chrome::TITLE_H * scale).round() - (BOTTOM_PAD * scale).round()) / glyphs.cell_h)
@@ -3713,6 +3740,7 @@ impl ApplicationHandler<UserEvent> for App {
             sync_hover: false,
             sync_form: None,
             actions: actions::load(),
+            action_run: None,
             action_form: None,
             chrome_hover: None,
             last_strip_click: Instant::now() - Duration::from_secs(1),
@@ -4097,6 +4125,17 @@ impl ApplicationHandler<UserEvent> for App {
                         if c.eq_ignore_ascii_case("c") && persist::is_claude(&st.tabs[st.active].launch.program) {
                             return;
                         }
+                    }
+                }
+                // Ctrl+Shift+1..9 runs the action of that tile. Physical key: the digit row on any layout.
+                if m.control_key() && m.shift_key() && !m.alt_key() {
+                    if let Some(i) = action_key(event.physical_key) {
+                        // A held key must not launch the action again.
+                        if i < st.actions.len() && !event.repeat {
+                            st.run_action(i, &ctx);
+                            st.window.request_redraw();
+                        }
+                        return;
                     }
                 }
                 // Terminal shortcuts take priority over the child app.

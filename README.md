@@ -102,6 +102,8 @@ version is available. Turn it off in **Settings → Automatic updates**.
 | Double-click a tab | Rename it |
 | Right-click a tab | To test, Done, Set aside |
 | Right-click **New session** | Launcher |
+| `Ctrl+Shift+1` … `Ctrl+Shift+9` | Run the action of that tile (number shown on the tile) |
+| Right-click an action tile | Edit the action |
 
 ## Settings and data
 

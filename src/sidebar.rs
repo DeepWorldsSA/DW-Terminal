@@ -26,9 +26,9 @@ pub enum Hit {
     Approve(usize),
     Settings,
     Resize,
-    /// An action chip above the settings button.
+    /// An action tile above the settings button.
     Action(usize),
-    /// The "+" chip: a new action.
+    /// The "+" tile: a new action.
     AddAction,
 }
 
@@ -109,8 +109,8 @@ pub struct Layout {
     inner: f32,
     button: Rect,
     settings: Rect,
-    /// One chip per action, then the "+" chip last.
-    chips: Vec<Rect>,
+    /// One tile per action, then the "+" tile last.
+    tiles: Vec<Rect>,
     label_y: f32,
     /// One rect per row; `Some(tab index)` for session rows, and whether the row shows the approve check.
     rows: Vec<(Option<usize>, Rect, bool)>,
@@ -123,9 +123,19 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// `chips`: label widths in px of the action chips, then of the "+" chip.
+    /// `actions`: number of action tiles; the "+" tile comes after them.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(visible: bool, logical_width: f32, height: f32, s: f32, cell_h: f32, rows: &[Row], chips: &[f32], scroll: f32) -> Self {
+    pub fn new(
+        visible: bool,
+        logical_width: f32,
+        height: f32,
+        s: f32,
+        cell_w: f32,
+        cell_h: f32,
+        rows: &[Row],
+        actions: usize,
+        scroll: f32,
+    ) -> Self {
         let width = if visible {
             (logical_width.clamp(MIN_WIDTH, MAX_WIDTH) * s).round()
         } else {
@@ -144,25 +154,28 @@ impl Layout {
         let label_y = margin + button_h + section;
         let item_h = cell_h + 2.0 * inner;
         let list_top = label_y + cell_h + gap;
-        // Action chips wrap left to right in a block that ends one gap above the settings button.
-        let chip_h = cell_h + 2.0 * (5.0 * s).round();
-        let chip_pad = (10.0 * s).round();
-        let mut chip_rects: Vec<Rect> = Vec::with_capacity(chips.len());
-        let (mut cx, mut cy) = (0.0f32, 0.0f32);
-        for w in chips {
-            let w = (w + 2.0 * chip_pad).min(full_w).round();
-            if cx > 0.0 && cx + w > full_w {
-                cx = 0.0;
-                cy += chip_h + gap;
+        // Action tiles: a grid of two lines each (name, then program and folder), in a block that
+        // ends one gap above the settings button. One column when the panel is too narrow for two.
+        let (tile_h, add_h) = tile_heights(s, cell_h);
+        let cols = if (full_w - gap) * 0.5 >= 13.0 * cell_w { 2 } else { 1 };
+        let col_w = ((full_w - gap * (cols - 1) as f32) / cols as f32).floor();
+        let mut tile_rects: Vec<Rect> = Vec::with_capacity(actions + 1);
+        for k in 0..=actions {
+            let (row, col) = (k / cols, k % cols);
+            let y = row as f32 * (tile_h + gap);
+            if k == actions && col == 0 {
+                // The "+" tile alone on its row: full width, one line high.
+                tile_rects.push([left, y, full_w, add_h]);
+            } else {
+                tile_rects.push([left + col as f32 * (col_w + gap), y, col_w, tile_h]);
             }
-            chip_rects.push([left + cx, cy, w, chip_h]);
-            cx += w + gap;
         }
-        let chips_top = if chip_rects.is_empty() { settings[1] } else { settings[1] - gap - (cy + chip_h) };
-        for r in &mut chip_rects {
-            r[1] += chips_top;
+        let block_h = tile_rects.last().map_or(0.0, |r| r[1] + r[3]);
+        let tiles_top = settings[1] - gap - block_h;
+        for r in &mut tile_rects {
+            r[1] += tiles_top;
         }
-        let list_bottom = chips_top - section;
+        let list_bottom = tiles_top - section;
         let mut y = list_top - scroll;
         let mut in_group = false;
         let mut rects = Vec::with_capacity(rows.len());
@@ -191,7 +204,7 @@ impl Layout {
             inner,
             button,
             settings,
-            chips: chip_rects,
+            tiles: tile_rects,
             label_y,
             rows: rects,
             icon: cell_h,
@@ -251,8 +264,8 @@ impl Layout {
         if inside(self.settings, x, y) {
             return Some(Hit::Settings);
         }
-        if let Some(i) = self.chips.iter().position(|r| inside(*r, x, y)) {
-            return Some(if i + 1 == self.chips.len() { Hit::AddAction } else { Hit::Action(i) });
+        if let Some(i) = self.tiles.iter().position(|r| inside(*r, x, y)) {
+            return Some(if i + 1 == self.tiles.len() { Hit::AddAction } else { Hit::Action(i) });
         }
         if y < self.list_top || y >= self.list_bottom {
             return None;
@@ -283,6 +296,21 @@ pub struct DrawState {
     pub settings_open: bool,
     pub accent: [f32; 4],
     pub time: f32,
+    /// The action just launched: its tile shows a spinner for a moment.
+    pub launched: Option<usize>,
+}
+
+/// One action tile: name on the first line, `meta` (program and folder) dimmed below.
+pub struct ActionTile<'a> {
+    pub name: &'a str,
+    pub meta: String,
+    pub color: [f32; 4],
+}
+
+/// Action tile height (name and meta lines) and "+" tile height (one line).
+fn tile_heights(s: f32, cell_h: f32) -> (f32, f32) {
+    let pad = (7.0 * s).round();
+    (2.0 * cell_h + 2.0 * pad, cell_h + 2.0 * (5.0 * s).round())
 }
 
 /// A full-width button: label on the left, shortcut hint on the right.
@@ -395,16 +423,13 @@ fn tail(glyphs: &GlyphCache, s: &str, max_w: f32) -> String {
 }
 
 /// Returns the instance range of the scrolling list, to draw under the list scissor.
-/// `actions`: name and color of each action chip; the "+" chip shows `add_label`.
-#[allow(clippy::too_many_arguments)]
 pub fn draw(
     out: &mut Vec<Instance>,
     glyphs: &mut GlyphCache,
     theme: &Theme,
     l: &Layout,
     rows: &[Row],
-    actions: &[(&str, [f32; 4])],
-    add_label: &str,
+    actions: &[ActionTile],
     d: &DrawState,
 ) -> (usize, usize) {
     if l.width <= 0.0 {
@@ -603,19 +628,39 @@ pub fn draw(
         ));
     }
 
-    // Action chips: the action color as a tint, the name in the text color.
-    for (i, r) in l.chips.iter().enumerate() {
-        let (label, color, hit) = match actions.get(i) {
-            Some((name, color)) => (*name, *color, Hit::Action(i)),
-            None => (add_label, fg, Hit::AddAction),
+    // Action tiles: the session color stripe on the left, name, then program and folder dimmed.
+    // Bottom right: the Ctrl+Shift+N shortcut, or a spinner just after a launch.
+    for (i, r) in l.tiles.iter().enumerate() {
+        let r = *r;
+        let Some(a) = actions.get(i) else {
+            let hot = d.hover == Some(Hit::AddAction);
+            out.push(rounded(r, radius, alpha(fg, if hot { 0.10 } else { 0.04 })));
+            let label = "+ Action";
+            let w = text_width(glyphs, label);
+            let ty = r[1] + ((r[3] - ch) * 0.5).round();
+            text(out, glyphs, r[0] + ((r[2] - w) * 0.5).round(), ty, label, alpha(fg, if hot { 0.9 } else { 0.5 }), r[2], 0);
+            continue;
         };
-        let hot = d.hover == Some(hit);
-        let fill = if hit == Hit::AddAction { alpha(fg, if hot { 0.12 } else { 0.05 }) } else { alpha(color, if hot { 0.36 } else { 0.22 }) };
-        out.push(rounded(*r, (r[3] * 0.5).round(), fill));
-        let pad = (10.0 * s).round();
-        let ty = r[1] + ((r[3] - ch) * 0.5).round();
-        let fg_chip = if hit == Hit::AddAction { alpha(fg, if hot { 0.9 } else { 0.55 }) } else { fg };
-        text(out, glyphs, r[0] + pad, ty, label, fg_chip, r[2] - 2.0 * pad, 0);
+        let hot = d.hover == Some(Hit::Action(i));
+        out.push(rounded(r, radius, if hot { alpha(a.color, 0.16) } else { alpha(fg, 0.045) }));
+        let stripe_w = (3.0 * s).round();
+        let inset = (8.0 * s).round();
+        out.push(rounded([r[0], r[1] + inset, stripe_w, r[3] - 2.0 * inset], stripe_w * 0.5, a.color));
+
+        let pad = (7.0 * s).round();
+        let x = r[0] + stripe_w + (9.0 * s).round();
+        // The badge sits on the meta line: the name keeps the full tile width.
+        let badge = [r[0] + r[2] - pad - ch, r[1] + pad + ch, ch, ch];
+        text(out, glyphs, x, r[1] + pad, a.name, fg, r[0] + r[2] - pad - x, 0);
+        let meta_room = badge[0] - (4.0 * s).round() - x;
+        text(out, glyphs, x, r[1] + pad + ch, &a.meta, alpha(fg, if hot { 0.6 } else { 0.4 }), meta_room, STYLE_SMALL);
+        if d.launched == Some(i) {
+            spinner(out, badge, (1.4 * s).max(1.0), a.color, d.time);
+        } else if i < 9 {
+            out.push(rounded(badge, (4.0 * s).round(), alpha(fg, if hot { 0.12 } else { 0.07 })));
+            let digit = char::from(b'1' + i as u8);
+            glyph_centered(out, glyphs, badge, digit, alpha(fg, if hot { 0.75 } else { 0.45 }), STYLE_SMALL);
+        }
     }
 
     let hot = d.hover == Some(Hit::Settings) || d.settings_open;
@@ -630,4 +675,45 @@ pub fn draw(
         fg,
     );
     (list_start, list_end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn overlap(a: Rect, b: Rect) -> bool {
+        a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+    }
+
+    #[test]
+    fn action_tiles_form_a_grid_above_settings() {
+        let (s, cw, ch) = (1.0, 8.0, 16.0);
+        // Wide panel, three actions: two columns, the "+" tile takes the free slot.
+        let l = Layout::new(true, 320.0, 800.0, s, cw, ch, &[], 3, 0.0);
+        assert_eq!(l.tiles.len(), 4);
+        assert_eq!(l.tiles[0][1], l.tiles[1][1]);
+        assert!(l.tiles[1][0] > l.tiles[0][0]);
+        assert_eq!(l.tiles[3][1], l.tiles[2][1]);
+        assert_eq!(l.tiles[3][2], l.tiles[2][2]);
+        // Two actions: the "+" tile is alone on its row, full width and lower.
+        let l2 = Layout::new(true, 320.0, 800.0, s, cw, ch, &[], 2, 0.0);
+        let add = l2.tiles[2];
+        assert_eq!(add[2], l2.settings[2]);
+        assert!(add[3] < l2.tiles[0][3]);
+        // Narrow panel: one column.
+        let l3 = Layout::new(true, MIN_WIDTH, 800.0, s, cw, ch, &[], 3, 0.0);
+        assert!(l3.tiles.windows(2).all(|w| w[1][1] > w[0][1]));
+        for l in [&l, &l2, &l3] {
+            for (i, a) in l.tiles.iter().enumerate() {
+                assert!(a[1] + a[3] < l.settings[1], "tile over the settings button");
+                assert!(a[1] > l.list_bottom, "tile over the session list");
+                assert!(l.tiles[i + 1..].iter().all(|b| !overlap(*a, *b)));
+            }
+            assert_eq!(l.hit(l.tiles[0][0] + 2.0, l.tiles[0][1] + 2.0).map(|h| h == Hit::Action(0)), Some(true));
+            let last = *l.tiles.last().unwrap();
+            assert_eq!(l.hit(last[0] + 2.0, last[1] + 2.0).map(|h| h == Hit::AddAction), Some(true));
+        }
+        // No action: only the "+" tile.
+        assert_eq!(Layout::new(true, 320.0, 800.0, s, cw, ch, &[], 0, 0.0).tiles.len(), 1);
+    }
 }
