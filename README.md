@@ -58,6 +58,7 @@ works, which one waits for you, and what is left to test.
 
 ### Comfort
 - `Ctrl+C`, `Ctrl+V`, `Ctrl+X`. Paste images and files.
+- Drop files on the window to type their paths.
 - Smooth scrolling, color transitions between sessions, animated backdrop: each can be turned off.
 - 5 themes (Ember, Abyss, Grove, Graphite, Paper), font size, ClearType option for LCD screens.
 

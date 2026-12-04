@@ -669,6 +669,8 @@ struct State {
     viewer_owner: Option<u64>,
     /// When to look for new artifacts in the owner session, after its output settles.
     artifact_due: Option<Instant>,
+    /// Files dropped on the window; winit sends one event per file, so they paste together once the drop ends.
+    dropped: Vec<std::path::PathBuf>,
     settings_open: bool,
     settings_hover: Option<settings::Hit>,
     quick_hover: bool,
@@ -1920,15 +1922,7 @@ impl State {
         };
         if let Ok(files) = clipboard.get().file_list() {
             if !files.is_empty() {
-                let paths: Vec<String> = files
-                    .iter()
-                    .map(|f| {
-                        let p = f.to_string_lossy();
-                        if p.contains(' ') { format!("\"{p}\"") } else { p.to_string() }
-                    })
-                    .collect();
-                self.clear_prompt();
-                self.paste_text(&paths.join(" "));
+                self.paste_paths(&files);
                 return true;
             }
         }
@@ -1940,6 +1934,19 @@ impl State {
             Err(_) => self.session().write(b"\x1bv".as_slice()),
         }
         true
+    }
+
+    /// Pastes paths separated by spaces, quoted when they hold a space.
+    fn paste_paths(&mut self, files: &[std::path::PathBuf]) {
+        let paths: Vec<String> = files
+            .iter()
+            .map(|f| {
+                let p = f.to_string_lossy();
+                if p.contains(' ') { format!("\"{p}\"") } else { p.to_string() }
+            })
+            .collect();
+        self.clear_prompt();
+        self.paste_text(&paths.join(" "));
     }
 
     fn paste_text(&self, text: &str) {
@@ -3726,6 +3733,7 @@ impl ApplicationHandler<UserEvent> for App {
             viewer_hover: None,
             viewer_owner: None,
             artifact_due: None,
+            dropped: Vec::new(),
             settings_open: false,
             settings_hover: None,
             quick_hover: false,
@@ -4021,6 +4029,7 @@ impl ApplicationHandler<UserEvent> for App {
                 st.mark_dirty();
             }
             WindowEvent::ModifiersChanged(m) => st.modifiers = m.state(),
+            WindowEvent::DroppedFile(path) => st.dropped.push(path),
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state != ElementState::Pressed {
                     return;
@@ -4890,6 +4899,10 @@ impl ApplicationHandler<UserEvent> for App {
         };
         if st.artifact_due.is_some_and(|at| at <= Instant::now()) {
             st.update_viewer();
+        }
+        if !st.dropped.is_empty() {
+            let files = std::mem::take(&mut st.dropped);
+            st.paste_paths(&files);
         }
         let next_pause = match (st.run_pauses(), st.artifact_due) {
             (Some(a), Some(b)) => Some(a.min(b)),
