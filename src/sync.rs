@@ -66,7 +66,8 @@ pub enum Cmd {
     /// A Claude tab opened its conversation (started) or waits for it (not started).
     Open { tab: u64, id: String, cwd: PathBuf, started: bool, takeover: bool },
     /// The tab closed. `delete` removes the conversation from the server when this PC owns it.
-    Close { id: String, delete: bool },
+    /// `hide`: another PC runs it; the shared list keeps it, this PC no longer shows it.
+    Close { id: String, delete: bool, hide: bool },
     /// The sessions list, persist encoding, local folders.
     Tabs(String),
     Login { url: String, user: String, password: Zeroizing<String>, invite: String, device: String },
@@ -503,6 +504,8 @@ struct Worker {
     tabs_version: u64,
     remote_tabs_version: u64,
     known: Vec<String>,
+    /// Ids closed here while another PC runs them: pushed in the shared list, never shown here.
+    hidden: Vec<String>,
     tabs_last: String,
     /// Settings version this PC holds, and the server's. None: the server has no settings yet (older server).
     settings_version: u64,
@@ -538,6 +541,7 @@ impl Worker {
             tabs_version: 0,
             remote_tabs_version: 0,
             known: Vec::new(),
+            hidden: Vec::new(),
             tabs_last: String::new(),
             settings_version: 0,
             remote_settings_version: None,
@@ -719,6 +723,11 @@ impl Worker {
                 let (Some(uuid), Some(path)) = (sc::uuid_bytes(&id), persist::transcript_path(&cwd, &id)) else {
                     return;
                 };
+                // Reopened here: shown again.
+                if let Some(i) = self.hidden.iter().position(|h| h == &id) {
+                    self.hidden.remove(i);
+                    self.save_state();
+                }
                 let c = self.convs.entry(id.clone()).or_insert(Conv {
                     tab,
                     path: path.clone(),
@@ -736,7 +745,13 @@ impl Worker {
                     self.check(&id, takeover);
                 }
             }
-            Cmd::Close { id, delete } => self.close(&id, delete),
+            Cmd::Close { id, delete, hide } => {
+                if hide && !self.hidden.contains(&id) && self.known.contains(&id) {
+                    self.hidden.push(id.clone());
+                    self.save_state();
+                }
+                self.close(&id, delete);
+            }
             Cmd::Tabs(text) => {
                 self.tabs_out = Some(text);
                 if self.account.is_some()
@@ -1402,6 +1417,8 @@ impl Worker {
         let (mut list, _) = persist::decode(&text);
         let ids = ids_of(&list);
         let removed = self.known.iter().filter(|k| !ids.contains(k)).cloned().collect();
+        self.hidden.retain(|h| ids.contains(h));
+        list.retain(|s| s.claude_id.as_ref().is_none_or(|id| !self.hidden.contains(id)));
         self.known = ids;
         self.tabs_version = version;
         self.tabs_last = normalize(&text);
@@ -1429,6 +1446,11 @@ impl Worker {
                 s.cwd = Some(PathBuf::from(remote));
             }
         }
+        // The last shared list holds the hidden entries, already with the remote folders.
+        let ids = ids_of(&list);
+        let (last, _) = persist::decode(&self.tabs_last);
+        let hidden = last.into_iter().filter(|s| s.claude_id.as_ref().is_some_and(|id| self.hidden.contains(id) && !ids.contains(id)));
+        list.extend(hidden);
         persist::encode(&list, active)
     }
 
@@ -1514,6 +1536,7 @@ impl Worker {
         self.recs.clear();
         self.tabs_version = 0;
         self.known.clear();
+        self.hidden.clear();
         self.tabs_last.clear();
         self.settings_version = 0;
         self.settings_last.clear();
@@ -1521,7 +1544,7 @@ impl Worker {
         self.save_state();
     }
 
-    /// sync_state.txt: account key, tabs version, known ids, then one line per conversation.
+    /// sync_state.txt: account key, tabs version, known and hidden ids, then one line per conversation.
     fn load_state(&mut self) {
         let Some(text) = self.file("sync_state.txt").and_then(|p| fs::read_to_string(p).ok()) else {
             return;
@@ -1536,6 +1559,7 @@ impl Worker {
                 ["settings", v] => self.settings_version = v.parse().unwrap_or(0),
                 ["slast", rest @ ..] => self.settings_last = rest.join("\t").replace("\\n", "\n"),
                 ["sout", k, v @ ..] => self.settings_out.push((k.to_string(), v.join("\t"))),
+                ["hidden", id] => self.hidden.push(id.to_string()),
                 ["conv", id, g, s, e, fp] => {
                     let fp = sc::unhex(fp).and_then(|b| <[u8; 32]>::try_from(b).ok()).unwrap_or_default();
                     let rec = Rec {
@@ -1561,6 +1585,9 @@ impl Worker {
         out.push_str(&format!("settings\t{}\nslast\t{}\n", self.settings_version, self.settings_last.replace('\n', "\\n")));
         for (k, v) in &self.settings_out {
             out.push_str(&format!("sout\t{k}\t{v}\n"));
+        }
+        for id in &self.hidden {
+            out.push_str(&format!("hidden\t{id}\n"));
         }
         for (id, r) in &self.recs {
             out.push_str(&format!("conv\t{id}\t{}\t{}\t{}\t{}\n", r.generation, r.synced, r.epoch, sc::hex(&r.fp)));

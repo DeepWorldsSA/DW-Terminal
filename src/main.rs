@@ -1440,8 +1440,9 @@ impl State {
         // A frozen child cannot handle the console close event: thaw it first.
         self.tabs[index].thaw();
         if let Some(id) = self.tabs[index].claude_id.clone() {
-            let delete = !matches!(self.tabs[index].sync, TabSync::Held(_));
-            self.sync.send(sync::Cmd::Close { id, delete });
+            // Another PC runs it: close it here only, the shared list keeps it for that PC.
+            let hide = matches!(self.tabs[index].sync, TabSync::Held(_)) || self.remote.get(&id).is_some_and(|r| r.holder.is_some());
+            self.sync.send(sync::Cmd::Close { id, delete: !hide, hide });
         }
         if self.pending_activate == Some(self.tabs[index].id) {
             self.pending_activate = None;
@@ -1480,7 +1481,7 @@ impl State {
             let old = t.claude_id.replace(id.clone());
             t.launch.args.retain(|a| a != "--resume");
             if let Some(old) = old {
-                self.sync.send(sync::Cmd::Close { id: old, delete: true });
+                self.sync.send(sync::Cmd::Close { id: old, delete: true, hide: false });
             }
             if let (true, Some(cwd)) = (t.session.is_some(), t.launch.cwd.clone()) {
                 self.sync.send(sync::Cmd::Open {
@@ -1772,7 +1773,7 @@ impl State {
             if self.pending_activate == Some(self.tabs[i].id) {
                 self.pending_activate = None;
             }
-            self.sync.send(sync::Cmd::Close { id, delete: false });
+            self.sync.send(sync::Cmd::Close { id, delete: false, hide: false });
             self.tabs.remove(i);
             if self.active > i {
                 self.active -= 1;
