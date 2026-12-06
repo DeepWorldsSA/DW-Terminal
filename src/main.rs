@@ -753,9 +753,13 @@ struct State {
     glows: Vec<(Instant, Point)>,
     type_glow: bool,
     erase_fade: bool,
-    /// Strength of the typed letter color, 0 to 1; the settings slider is being dragged.
+    /// Strength of the typed letter color, 0 to 1.
     type_color: f32,
-    slider_drag: bool,
+    /// Space between the sidebar edge and the grid, and left space inside a session row, in logical px.
+    conversation_gap: f32,
+    tab_pad: f32,
+    /// The settings slider being dragged.
+    slider_drag: Option<settings::Hit>,
     /// Typing effects in white (a glow) instead of the session color.
     type_white: bool,
     /// Grid cell of the caret, the real cursor or the one Claude paints.
@@ -809,6 +813,7 @@ impl State {
             self.actions.len(),
             self.list_scroll,
         )
+        .with_tab_pad(self.tab_pad)
     }
 
     fn sidebar_px(&self) -> f32 {
@@ -1242,7 +1247,7 @@ impl State {
     /// Top-left of the terminal grid: right of the sidebar, under the title strip.
     /// The grid hangs from the bottom of the window: the part of a row left over goes under the title strip.
     fn origin(&self) -> (f32, f32) {
-        let p = (PADDING * self.scale()).round();
+        let p = ((if self.sidebar_visible { self.conversation_gap } else { PADDING }) * self.scale()).round();
         let (_, h) = self.renderer.size();
         let top = (chrome::TITLE_H * self.scale()).round();
         let bottom = (BOTTOM_PAD * self.scale()).round();
@@ -1802,6 +1807,20 @@ impl State {
             accent: css(accent),
         };
         self.sync_form = sync_form::Form::open(&self.window, &self.proxy, r, &colors);
+    }
+
+    /// Applies a settings slider value, 0 to 1. The gap sliders snap to whole px.
+    fn set_slider(&mut self, hit: settings::Hit, v: f32) {
+        let px = (v * config::MAX_GAP).round();
+        match hit {
+            settings::Hit::ConversationGap if px != self.conversation_gap => {
+                self.conversation_gap = px;
+                self.relayout();
+            }
+            settings::Hit::TabPad => self.tab_pad = px,
+            settings::Hit::TypeColor => self.type_color = v,
+            _ => {}
+        }
     }
 
     fn relayout(&mut self) {
@@ -3418,7 +3437,8 @@ impl App {
             &rows,
             st.actions.len(),
             st.list_scroll,
-        );
+        )
+        .with_tab_pad(st.tab_pad);
         // Keep the scroll in range, and bring the active row into view after a switch.
         st.list_scroll_target = st.list_scroll_target.clamp(0.0, layout.max_scroll());
         if std::mem::take(&mut st.reveal_active) {
@@ -3551,6 +3571,8 @@ impl App {
                 type_white: self.config.type_white,
                 viewer: self.config.viewer,
                 type_color: st.type_color,
+                conversation_gap: st.conversation_gap,
+                tab_pad: st.tab_pad,
                 sound_file: self.config.done_sound.as_ref().map(|p| p.to_string_lossy().to_string()),
                 folder: self
                     .config
@@ -3651,7 +3673,8 @@ impl ApplicationHandler<UserEvent> for App {
         let size = window.inner_size();
         let layout = sidebar::Layout::new(true, self.config.sidebar_width, size.height as f32, scale, glyphs.cell_w, glyphs.cell_h, &[], 0, 0.0);
         let pad = (PADDING * scale).round();
-        let cols = ((size.width as f32 - layout.width - 2.0 * pad) / glyphs.cell_w - RESERVE_COLS).floor().max(2.0) as usize;
+        let gap = (self.config.conversation_gap * scale).round();
+        let cols = ((size.width as f32 - layout.width - gap - pad) / glyphs.cell_w - RESERVE_COLS).floor().max(2.0) as usize;
         let rows = ((size.height as f32 - (chrome::TITLE_H * scale).round() - (BOTTOM_PAD * scale).round()) / glyphs.cell_h)
             .floor()
             .max(1.0) as usize;
@@ -3791,7 +3814,9 @@ impl ApplicationHandler<UserEvent> for App {
             type_glow: self.config.type_glow,
             erase_fade: self.config.erase_fade,
             type_color: self.config.type_color,
-            slider_drag: false,
+            conversation_gap: self.config.conversation_gap,
+            tab_pad: self.config.tab_pad,
+            slider_drag: None,
             type_white: self.config.type_white,
             caret_cell: None,
             typed_at: None,
@@ -4382,8 +4407,9 @@ impl ApplicationHandler<UserEvent> for App {
                     });
                     return;
                 }
-                if st.settings_open && st.slider_drag {
-                    st.type_color = st.settings_layout(self.themes.len()).type_color_at(position.x as f32);
+                if let Some(hit) = st.slider_drag.filter(|_| st.settings_open) {
+                    let v = st.settings_layout(self.themes.len()).slider_at(hit, position.x as f32);
+                    st.set_slider(hit, v);
                     return st.window.request_redraw();
                 }
                 if st.settings_open {
@@ -4652,9 +4678,21 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if st.settings_open {
                     // The slider value is saved once, when the drag ends.
-                    if !pressed && button == MouseButton::Left && std::mem::take(&mut st.slider_drag) {
-                        self.config.type_color = st.type_color;
-                        config::save("type_color", &format!("{}", (st.type_color * 100.0).round()));
+                    if !pressed && button == MouseButton::Left && let Some(hit) = st.slider_drag.take() {
+                        match hit {
+                            settings::Hit::ConversationGap => {
+                                self.config.conversation_gap = st.conversation_gap;
+                                config::save("conversation_gap", &format!("{}", st.conversation_gap));
+                            }
+                            settings::Hit::TabPad => {
+                                self.config.tab_pad = st.tab_pad;
+                                config::save("tab_pad", &format!("{}", st.tab_pad));
+                            }
+                            _ => {
+                                self.config.type_color = st.type_color;
+                                config::save("type_color", &format!("{}", (st.type_color * 100.0).round()));
+                            }
+                        }
                         return;
                     }
                     if !(pressed && button == MouseButton::Left) {
@@ -4726,9 +4764,10 @@ impl ApplicationHandler<UserEvent> for App {
                             st.glyphs.set_cleartype(on);
                             st.mark_dirty();
                         }
-                        settings::Hit::TypeColor => {
-                            st.slider_drag = true;
-                            st.type_color = st.settings_layout(self.themes.len()).type_color_at(st.mouse_px.x as f32);
+                        hit @ (settings::Hit::TypeColor | settings::Hit::ConversationGap | settings::Hit::TabPad) => {
+                            st.slider_drag = Some(hit);
+                            let v = st.settings_layout(self.themes.len()).slider_at(hit, st.mouse_px.x as f32);
+                            st.set_slider(hit, v);
                             st.window.request_redraw();
                         }
                         settings::Hit::Viewer => {

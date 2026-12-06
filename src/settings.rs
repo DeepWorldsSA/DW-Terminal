@@ -26,6 +26,8 @@ pub enum Hit {
     EraseFade,
     TypeWhite,
     TypeColor,
+    ConversationGap,
+    TabPad,
     Viewer,
     SoundFile,
     SoundReset,
@@ -73,6 +75,8 @@ pub struct Layout {
     erase_fade: Rect,
     type_white: Rect,
     type_color: Rect,
+    conversation_gap: Rect,
+    tab_pad: Rect,
     viewer: Rect,
     auto_update: Rect,
     footer_y: f32,
@@ -110,7 +114,7 @@ impl Layout {
             control_h,
             control_h,
             rows(action_count + 1),
-            rows(4),
+            rows(6),
             rows(4),
             rows(4),
             rows(3),
@@ -139,7 +143,7 @@ impl Layout {
         let (mut minus, mut value, mut plus, mut folder, mut sync) = (zero, zero, zero, zero, zero);
         let mut actions = Vec::with_capacity(action_count);
         let mut new_action = zero;
-        let mut toggles = [zero; 15];
+        let mut toggles = [zero; 17];
         for (i, &c) in col_of.iter().enumerate() {
             let x = pad + c as f32 * (col_w + col_gap);
             let mut y = ys[c];
@@ -175,11 +179,15 @@ impl Layout {
                 _ => {
                     let first = match i {
                         5 => 0,
-                        6 => 4,
-                        7 => 8,
-                        _ => 12,
+                        6 => 6,
+                        7 => 10,
+                        _ => 14,
                     };
-                    let count = if i == 8 { 3 } else { 4 };
+                    let count = match i {
+                        5 => 6,
+                        8 => 3,
+                        _ => 4,
+                    };
                     for t in &mut toggles[first..first + count] {
                         *t = line(&mut y);
                     }
@@ -187,7 +195,7 @@ impl Layout {
             }
             ys[c] = y - gap + section;
         }
-        let [animate, smooth, color_fade, cleartype, sound, sound_all, sound_focus, sound_file, type_glow, erase_fade, type_white, type_color, usage, viewer, auto_update] = toggles;
+        let [animate, smooth, color_fade, cleartype, conversation_gap, tab_pad, sound, sound_all, sound_focus, sound_file, type_glow, erase_fade, type_white, type_color, usage, viewer, auto_update] = toggles;
         let sound_reset = [sound_file[0] + sound_file[2] - control_h, sound_file[1], control_h, control_h];
         let footer_y = ys.iter().copied().fold(top, f32::max);
         let full_h = footer_y + cell_h + pad;
@@ -230,6 +238,8 @@ impl Layout {
             erase_fade: shift(erase_fade),
             type_white: shift(type_white),
             type_color: shift(type_color),
+            conversation_gap: shift(conversation_gap),
+            tab_pad: shift(tab_pad),
             viewer: shift(viewer),
             auto_update: shift(auto_update),
             footer_y: footer_y + oy,
@@ -246,7 +256,7 @@ impl Layout {
         v.extend([
             self.minus, self.value, self.plus, self.folder, self.sync, self.new_action, self.animate, self.smooth, self.color_fade,
             self.cleartype, self.sound, self.sound_all, self.sound_focus, self.sound_file, self.usage, self.type_glow, self.erase_fade,
-            self.type_white, self.type_color, self.viewer, self.auto_update,
+            self.type_white, self.type_color, self.conversation_gap, self.tab_pad, self.viewer, self.auto_update,
         ]);
         v
     }
@@ -309,6 +319,12 @@ impl Layout {
         if inside(self.type_color, x, y) {
             return Hit::TypeColor;
         }
+        if inside(self.conversation_gap, x, y) {
+            return Hit::ConversationGap;
+        }
+        if inside(self.tab_pad, x, y) {
+            return Hit::TabPad;
+        }
         if inside(self.viewer, x, y) {
             return Hit::Viewer;
         }
@@ -333,17 +349,21 @@ impl Layout {
         Hit::Card
     }
 
-    /// Slider track of the typed letter color: the right half of its row.
-    fn color_track(&self) -> Rect {
-        let a = self.type_color;
+    /// Slider track of a row: its right part.
+    fn track(&self, a: Rect) -> Rect {
         let h = (4.0 * self.s).round().max(3.0);
         let w = (a[2] * 0.4).round();
         [a[0] + a[2] - self.inner - w, a[1] + ((a[3] - h) * 0.5).round(), w, h]
     }
 
-    /// Slider value under the mouse x, 0 to 1.
-    pub fn type_color_at(&self, x: f32) -> f32 {
-        let t = self.color_track();
+    /// Value under the mouse x of the slider `hit`, 0 to 1.
+    pub fn slider_at(&self, hit: Hit, x: f32) -> f32 {
+        let a = match hit {
+            Hit::ConversationGap => self.conversation_gap,
+            Hit::TabPad => self.tab_pad,
+            _ => self.type_color,
+        };
+        let t = self.track(a);
         ((x - t[0]) / t[2]).clamp(0.0, 1.0)
     }
 
@@ -370,6 +390,9 @@ pub struct View {
     pub viewer: bool,
     /// Strength of the typing effects, 0 to 1.
     pub type_color: f32,
+    /// Conversation gap and tab pad, in logical px.
+    pub conversation_gap: f32,
+    pub tab_pad: f32,
     /// Chosen completion sound; None = the default chime.
     pub sound_file: Option<String>,
     pub folder: String,
@@ -584,6 +607,12 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, themes: &[Theme], 
         v.accent,
         fg,
     );
+    let gap = v.conversation_gap / crate::config::MAX_GAP;
+    let label = format!("Conversation gap  {} px", v.conversation_gap.round());
+    slider_row(out, glyphs, l, l.conversation_gap, &label, gap, hot(Hit::ConversationGap), v.accent, fg);
+    let pad = v.tab_pad / crate::config::MAX_GAP;
+    let label = format!("Session row inset  {} px", v.tab_pad.round());
+    slider_row(out, glyphs, l, l.tab_pad, &label, pad, hot(Hit::TabPad), v.accent, fg);
 
     toggle_row(
         out,
@@ -687,20 +716,8 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, themes: &[Theme], 
         v.accent,
         fg,
     );
-    // Slider: label and percent on the left, track on the right, a filled part and a knob.
-    let a = l.type_color;
-    if hot(Hit::TypeColor) {
-        out.push(rounded(a, radius, alpha(fg, 0.06)));
-    }
-    let t = l.color_track();
-    let ty = a[1] + ((a[3] - ch) * 0.5).round();
     let label = format!("Typing effect  {}%", (v.type_color * 100.0).round());
-    text(out, glyphs, a[0] + l.inner, ty, &label, fg, t[0] - a[0] - 2.0 * l.inner, 0);
-    out.push(rounded(t, t[3] * 0.5, alpha(fg, 0.18)));
-    let fill = (t[2] * v.type_color).round();
-    out.push(rounded([t[0], t[1], fill, t[3]], t[3] * 0.5, v.accent));
-    let knob = (ch * 0.42).round();
-    out.push(rounded([t[0] + fill - knob, t[1] + t[3] * 0.5 - knob, 2.0 * knob, 2.0 * knob], knob, [1.0, 1.0, 1.0, 0.95]));
+    slider_row(out, glyphs, l, l.type_color, &label, v.type_color, hot(Hit::TypeColor), v.accent, fg);
     toggle_row(
         out,
         glyphs,
@@ -737,6 +754,33 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, themes: &[Theme], 
         out.push(rounded([c[0] + c[2] - inset - bar_w, thumb_y, bar_w, thumb_h], bar_w * 0.5, alpha(fg, 0.28)));
     }
     (content_start, content_end)
+}
+
+/// Label and value on the left; track, filled part and knob on the right. `value` is 0 to 1.
+#[allow(clippy::too_many_arguments)]
+fn slider_row(
+    out: &mut Vec<Instance>,
+    glyphs: &mut GlyphCache,
+    l: &Layout,
+    a: Rect,
+    label: &str,
+    value: f32,
+    hot: bool,
+    accent: [f32; 4],
+    fg: [f32; 4],
+) {
+    let ch = glyphs.cell_h;
+    if hot {
+        out.push(rounded(a, (RADIUS * l.s).round(), alpha(fg, 0.06)));
+    }
+    let t = l.track(a);
+    let ty = a[1] + ((a[3] - ch) * 0.5).round();
+    text(out, glyphs, a[0] + l.inner, ty, label, fg, t[0] - a[0] - 2.0 * l.inner, 0);
+    out.push(rounded(t, t[3] * 0.5, alpha(fg, 0.18)));
+    let fill = (t[2] * value.clamp(0.0, 1.0)).round();
+    out.push(rounded([t[0], t[1], fill, t[3]], t[3] * 0.5, accent));
+    let knob = (ch * 0.42).round();
+    out.push(rounded([t[0] + fill - knob, t[1] + t[3] * 0.5 - knob, 2.0 * knob, 2.0 * knob], knob, [1.0, 1.0, 1.0, 0.95]));
 }
 
 /// Label on the left, on/off switch on the right.

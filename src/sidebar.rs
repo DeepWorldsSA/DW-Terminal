@@ -107,6 +107,8 @@ pub struct Layout {
     /// Left edge of the rows: the margin plus the window-side pad.
     left: f32,
     inner: f32,
+    /// Left space inside a session row, before its stripe-side icon.
+    tab_pad: f32,
     button: Rect,
     settings: Rect,
     /// One tile per action, then the "+" tile last.
@@ -202,6 +204,7 @@ impl Layout {
             margin,
             left,
             inner,
+            tab_pad: inner,
             button,
             settings,
             tiles: tile_rects,
@@ -213,6 +216,12 @@ impl Layout {
             content_h: y + scroll - list_top,
             scroll,
         }
+    }
+
+    /// Sets the left space inside the session rows, in logical px.
+    pub fn with_tab_pad(mut self, logical: f32) -> Self {
+        self.tab_pad = (logical * self.s).round();
+        self
     }
 
     pub fn max_scroll(&self) -> f32 {
@@ -527,7 +536,7 @@ pub fn draw(
                 alpha(tab.color, stripe_a),
             ));
             let dot = (3.5 * s).round();
-            let dot_cx = r[0] + l.inner + stripe_w + dot;
+            let dot_cx = r[0] + l.tab_pad + stripe_w + dot;
             let dot_color = match tab.status {
                 Status::Working | Status::Finished => tab.color,
                 Status::Bell => [0.91, 0.75, 0.49, 1.0],
@@ -537,7 +546,7 @@ pub fn draw(
             lead_x = dot_cx + dot;
         } else {
             let size = (ch * 0.8).round();
-            let cx = r[0] + l.inner + size * 0.5;
+            let cx = r[0] + l.tab_pad + size * 0.5;
             mark_icon(out, glyphs, tab.mark, cx, line + ch * 0.5, size, s, panel, quiet.max(0.75));
             lead_x = cx + size * 0.5;
         }

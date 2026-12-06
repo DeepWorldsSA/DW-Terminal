@@ -30,10 +30,17 @@ pub fn on_shared_save(hook: SaveHook) {
     let _ = SAVE_HOOK.set(hook);
 }
 
+/// Upper bound of the conversation gap and of the tab pad, in logical px.
+pub const MAX_GAP: f32 = 64.0;
+
 pub struct Config {
     pub font: Option<String>,
     pub font_size: f32,
     pub sidebar_width: f32,
+    /// Space between the sidebar edge and the conversation, in logical px.
+    pub conversation_gap: f32,
+    /// Left space inside a session row of the sidebar, in logical px.
+    pub tab_pad: f32,
     pub theme: String,
     pub animate: bool,
     pub smooth_scroll: bool,
@@ -75,6 +82,9 @@ const DEFAULT: &str = "\
 font =
 font_size = 11
 sidebar_width = 236
+# conversation_gap, tab_pad: in px, 0 to 64.
+conversation_gap = 32.5
+tab_pad = 32.5
 # theme: Ember, Abyss, Grove, Graphite or Paper
 theme = Ember
 animate = true
@@ -109,6 +119,8 @@ pub fn load() -> Config {
         font: None,
         font_size: 11.0,
         sidebar_width: 236.0,
+        conversation_gap: 32.5,
+        tab_pad: 32.5,
         theme: "Ember".into(),
         animate: true,
         smooth_scroll: true,
@@ -149,6 +161,8 @@ pub fn load() -> Config {
             "font" if !value.is_empty() => cfg.font = Some(value.to_string()),
             "font_size" => cfg.font_size = value.parse().unwrap_or(cfg.font_size).clamp(6.0, 40.0),
             "sidebar_width" => cfg.sidebar_width = value.parse().unwrap_or(cfg.sidebar_width),
+            "conversation_gap" => cfg.conversation_gap = value.parse().unwrap_or(cfg.conversation_gap).clamp(0.0, MAX_GAP),
+            "tab_pad" => cfg.tab_pad = value.parse().unwrap_or(cfg.tab_pad).clamp(0.0, MAX_GAP),
             "theme" if !value.is_empty() => cfg.theme = value.to_string(),
             "animate" => cfg.animate = value != "false",
             "smooth_scroll" => cfg.smooth_scroll = value != "false",
