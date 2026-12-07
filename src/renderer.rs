@@ -47,6 +47,11 @@ pub struct Renderer {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     bg_pipeline: wgpu::RenderPipeline,
+    /// The backdrop drawn once, copied to each frame while its inputs stay the same.
+    bg_cache: Option<wgpu::Texture>,
+    bg_key: Option<[f32; 24]>,
+    /// The surface accepts copies: the backdrop cache can be used.
+    can_copy: bool,
     cell_pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     globals_buf: wgpu::Buffer,
@@ -103,13 +108,18 @@ impl Renderer {
         let caps = surface.get_capabilities(&adapter);
         // Non-sRGB target: blending in gamma space gives the crisp text look of classic terminals.
         let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
+        let can_copy = caps.usages.contains(wgpu::TextureUsages::COPY_DST);
         let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
             wgpu::PresentMode::Mailbox
         } else {
             wgpu::PresentMode::Fifo
         };
         let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: if can_copy {
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST
+            } else {
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+            },
             format,
             width: size.width.max(1),
             height: size.height.max(1),
@@ -286,6 +296,9 @@ impl Renderer {
             queue,
             config,
             bg_pipeline,
+            bg_cache: None,
+            bg_key: None,
+            can_copy,
             cell_pipeline,
             bind_group,
             globals_buf,
@@ -318,6 +331,8 @@ impl Renderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
+        self.bg_cache = None;
+        self.bg_key = None;
         true
     }
 
@@ -377,25 +392,43 @@ impl Renderer {
         self.clips.sort_by_key(|c| c.0);
     }
 
-    pub fn render(&mut self, globals: &Globals) {
-        self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(globals));
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Suboptimal(_) | wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
-                self.window.request_redraw();
-                return;
-            }
-            _ => {
-                self.window.request_redraw();
-                return;
-            }
+    /// Everything the backdrop shader reads. The cursor halo only shows with the focus.
+    fn bg_inputs(g: &Globals) -> [f32; 24] {
+        let cursor = if g.focus > 0.0 { g.cursor } else { [0.0; 4] };
+        let mut k = [0.0; 24];
+        k[..4].copy_from_slice(&[g.screen[0], g.screen[1], g.time, g.focus]);
+        k[4..8].copy_from_slice(&cursor);
+        k[8..12].copy_from_slice(&g.bg);
+        k[12..16].copy_from_slice(&g.accent);
+        k[16..20].copy_from_slice(&g.accent2);
+        k
+    }
+
+    /// Draws the backdrop into the cache if its inputs changed, then copies the cache to `target`.
+    fn copy_backdrop(&mut self, encoder: &mut wgpu::CommandEncoder, globals: &Globals, target: &wgpu::Texture) {
+        let size = wgpu::Extent3d {
+            width: self.config.width,
+            height: self.config.height,
+            depth_or_array_layers: 1,
         };
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        {
+        let cache = self.bg_cache.get_or_insert_with(|| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("backdrop"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.config.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        });
+        let key = Self::bg_inputs(globals);
+        if self.bg_key != Some(key) {
+            self.bg_key = Some(key);
+            let view = cache.create_view(&wgpu::TextureViewDescriptor::default());
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
+                label: Some("backdrop"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
@@ -413,6 +446,54 @@ impl Renderer {
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_pipeline(&self.bg_pipeline);
             pass.draw(0..3, 0..1);
+        }
+        encoder.copy_texture_to_texture(cache.as_image_copy(), target.as_image_copy(), size);
+    }
+
+    /// False if no frame was shown: the caller draws again at the next display refresh.
+    /// `still_bg`: the backdrop does not move, so it comes from the cache.
+    pub fn render(&mut self, globals: &Globals, still_bg: bool) -> bool {
+        self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(globals));
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Suboptimal(_) | wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.device, &self.config);
+                return false;
+            }
+            _ => return false,
+        };
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let cached = still_bg && self.can_copy;
+        if cached {
+            self.copy_backdrop(&mut encoder, globals, &frame.texture);
+        } else {
+            // A moving backdrop changes every frame: the cache would only add a copy.
+            self.bg_cache = None;
+            self.bg_key = None;
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: if cached { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) },
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            if !cached {
+                pass.set_pipeline(&self.bg_pipeline);
+                pass.draw(0..3, 0..1);
+            }
             if self.instance_count > 0 {
                 pass.set_pipeline(&self.cell_pipeline);
                 pass.set_vertex_buffer(0, self.instance_buf.slice(..));
@@ -433,5 +514,6 @@ impl Renderer {
         self.queue.submit(Some(encoder.finish()));
         self.window.pre_present_notify();
         self.queue.present(frame);
+        true
     }
 }

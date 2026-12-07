@@ -31,6 +31,7 @@ mod ui;
 mod update;
 mod usage;
 mod viewer;
+mod visibility;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -68,9 +69,14 @@ const RESERVE_COLS: f32 = 2.0;
 const MESSAGE_INDENT: f32 = 3.0;
 /// Space under the last grid row, in logical px.
 const BOTTOM_PAD: f32 = 6.0;
-const FRAME_ANIM: Duration = Duration::from_millis(33);
-// UI effects (spinner, breath, caret) run at 60 fps for smooth motion.
+/// Backdrop, caret breath and spinner: slow motions, 20 fps is enough.
+const FRAME_ANIM: Duration = Duration::from_millis(50);
+/// Tab breath, flash, rename caret, and output frames without the focus.
+const FRAME_SLOW: Duration = Duration::from_millis(100);
+/// Shortest frame when the display rate is unknown. Glides, scrolls and output follow the display.
 const FRAME_UI: Duration = Duration::from_millis(16);
+/// A hidden window draws nothing: it only checks the sessions and whether it shows again.
+const HIDDEN_POLL: Duration = Duration::from_millis(250);
 /// Smooth scroll speed: 1/s. Low enough that wheel notches chain into one motion.
 const SCROLL_EASE: f32 = 10.0;
 /// Typing glow duration, and the caret breath: full for CARET_HOLD s after a key, then one cycle per CARET_PERIOD s.
@@ -398,6 +404,10 @@ impl Tab {
         } else {
             0.0
         }
+    }
+
+    fn flashing(&self) -> bool {
+        self.flash_at.is_some_and(|a| a.elapsed().as_secs_f32() < FLASH_END)
     }
 
     fn working(&self) -> bool {
@@ -789,6 +799,18 @@ struct State {
     cursor_visible: bool,
     snap_cursor: bool,
     last_frame: Instant,
+    /// Shortest frame: one display refresh.
+    min_frame: Duration,
+    /// A redraw was asked before `min_frame` elapsed: draw it when it does.
+    frame_pending: bool,
+    /// A glide, a scroll or a fade still runs.
+    animating: bool,
+    hidden: bool,
+    hidden_at: Option<Instant>,
+    /// Animation clock, in seconds. It stops without the focus: every loop freezes.
+    clock: f32,
+    /// `hidden` as the frame pacing last handled it: redraws can change `hidden` in between.
+    hidden_handled: bool,
     font_pt: f32,
     default_pt: f32,
     shown: bool,
@@ -866,6 +888,33 @@ impl State {
         }
         if !was_open || !self.viewer.open {
             self.relayout();
+        }
+    }
+
+    /// Shortest frame for output and hover: the display rate, 10 fps without the focus.
+    fn frame_floor(&self) -> Duration {
+        if self.focused { self.min_frame } else { FRAME_SLOW }
+    }
+
+    /// Checks again at most every `HIDDEN_POLL`. A focused window is never covered.
+    fn is_hidden(&mut self) -> bool {
+        if self.hidden_at.is_some_and(|at| at.elapsed() < HIDDEN_POLL) {
+            return self.hidden;
+        }
+        self.hidden_at = Some(Instant::now());
+        let size = self.window.inner_size();
+        self.hidden = size.width == 0
+            || size.height == 0
+            || self.window.is_minimized() == Some(true)
+            || (!self.focused && self.hwnd().is_some_and(|h| visibility::hidden(h, self.window.is_maximized())));
+        self.hidden
+    }
+
+    fn hwnd(&self) -> Option<windows_sys::Win32::Foundation::HWND> {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        match self.window.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(w) => Some(w.hwnd.get() as _),
+            _ => None,
         }
     }
 
@@ -3003,7 +3052,8 @@ impl State {
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().min(0.1);
         self.last_frame = now;
-        if self.snap_cursor {
+        // Without the focus the cursor jumps: a glide would draw frames at the display rate.
+        if self.snap_cursor || !self.focused {
             self.snap_cursor = false;
             self.cursor_smooth = self.cursor_target;
         }
@@ -3023,9 +3073,6 @@ impl State {
             } else {
                 self.cursor_smooth[i] = self.cursor_target[i];
             }
-        }
-        if self.tabs.iter().any(|t| t.flash_at.is_some_and(|a| a.elapsed().as_secs_f32() < FLASH_END)) || self.launched_action().is_some() {
-            moving = true;
         }
         if self.scroll_frac != 0.0 {
             self.scroll_frac -= self.scroll_frac * (1.0 - (-dt * SCROLL_EASE).exp());
@@ -3103,15 +3150,16 @@ impl State {
     }
 
 
-    /// Updates per-tab status; returns true if a session just finished.
-    /// (a task just finished, a task still runs).
-    fn update_status(&mut self) -> (bool, bool) {
+    /// Updates per-tab status: (a task just finished, a task still runs, a task started or finished).
+    fn update_status(&mut self) -> (bool, bool, bool) {
         let active = self.active;
         let mut finished = false;
         let mut running = false;
+        let mut changed = false;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             let working = tab.working();
             running |= working;
+            changed |= working != tab.was_working;
             // Parked sessions finish quietly: no breath for done or set-aside work.
             if tab.was_working && !working && !tab.mark.parks() {
                 finished = true;
@@ -3122,7 +3170,7 @@ impl State {
             }
             tab.was_working = working;
         }
-        (finished, running)
+        (finished, running, changed)
     }
 
     fn sidebar_click(&mut self, hit: Hit, app: &AppCtx) -> bool {
@@ -3391,10 +3439,41 @@ impl App {
         st.mark_dirty();
     }
 
-    fn redraw(&mut self) {
+    /// Flashes the taskbar and plays the chime when a task finishes. Also runs with no frame to draw.
+    fn check_status(&mut self) {
         let Some(st) = self.state.as_mut() else {
             return;
         };
+        let (finished, running, changed) = st.update_status();
+        if changed {
+            st.window.request_redraw();
+        }
+        if finished && !st.focused {
+            st.window
+                .request_user_attention(Some(winit::window::UserAttentionType::Informational));
+        }
+        if finished && (!st.focused || self.config.sound_focused) && self.config.sound && !(self.config.sound_wait_all && running) {
+            sound::play_done(self.config.done_sound.as_deref());
+        }
+    }
+
+    /// `force` draws now: resizes need their frame at once. Other frames wait for the display rate,
+    /// and a hidden window draws none.
+    fn redraw(&mut self, force: bool) {
+        self.check_status();
+        let Some(st) = self.state.as_mut() else {
+            return;
+        };
+        if !force {
+            if st.is_hidden() {
+                return;
+            }
+            if st.last_frame.elapsed() < st.frame_floor() {
+                st.frame_pending = true;
+                return;
+            }
+        }
+        st.frame_pending = false;
         let inner = st.window.inner_size();
         let (sw, sh) = st.renderer.size();
         if inner.width > 0 && inner.height > 0 && (inner.width as f32 != sw || inner.height as f32 != sh) {
@@ -3413,18 +3492,13 @@ impl App {
         }
         st.update_accent();
         let accent = st.accent_now();
-        let moving = st.animate();
-        let (finished, running) = st.update_status();
-        if finished && !st.focused {
-            st.window
-                .request_user_attention(Some(winit::window::UserAttentionType::Informational));
-        }
-        if finished && (!st.focused || self.config.sound_focused) && self.config.sound && !(self.config.sound_wait_all && running) {
-            sound::play_done(self.config.done_sound.as_deref());
-        }
+        st.animating = st.animate();
 
         let (w, h) = st.renderer.size();
-        let time = self.start.elapsed().as_secs_f32();
+        if st.focused {
+            st.clock = self.start.elapsed().as_secs_f32();
+        }
+        let time = st.clock;
         st.frame_instances.clear();
         let rows = build_rows(&st.tabs, st.active, st.rename.as_ref(), st.rename_selected);
         let layout = sidebar::Layout::new(
@@ -3627,13 +3701,13 @@ impl App {
             text_ratios: st.glyphs.text_params().0,
             text_contrast: [st.glyphs.text_params().1, 0.0, 0.0, 0.0],
         };
-        st.renderer.render(&globals);
-        if !st.shown {
+        // A stopped clock leaves only the cursor halo and the accent to move the backdrop.
+        let still_bg = !st.focused || !st.animate_bg;
+        if !st.renderer.render(&globals, still_bg) {
+            st.frame_pending = true;
+        } else if !st.shown {
             st.shown = true;
             log_line("first frame");
-        }
-        if moving {
-            st.window.request_redraw();
         }
     }
 }
@@ -3739,6 +3813,9 @@ impl ApplicationHandler<UserEvent> for App {
         }
         usage::ENABLED.store(self.config.usage, std::sync::atomic::Ordering::Relaxed);
         usage::spawn(self.event_proxy.clone());
+        let min_frame = refresh_period(&window);
+        // Launched in the background, the window gets no Focused event to say it has none.
+        let focused = window.has_focus();
         self.state = Some(State {
             proxy: self.event_proxy.clone(),
             window,
@@ -3829,7 +3906,7 @@ impl ApplicationHandler<UserEvent> for App {
             frame_instances: Vec::with_capacity(16 * 1024),
             cursor_index: 0,
             dirty: true,
-            focused: true,
+            focused,
             modifiers: ModifiersState::empty(),
             mouse_px: PhysicalPosition::new(0.0, 0.0),
             mouse_down: None,
@@ -3840,6 +3917,13 @@ impl ApplicationHandler<UserEvent> for App {
             cursor_visible: false,
             snap_cursor: true,
             last_frame: Instant::now(),
+            min_frame,
+            frame_pending: false,
+            animating: false,
+            hidden: false,
+            hidden_at: None,
+            hidden_handled: false,
+            clock: 0.0,
             font_pt: self.config.font_size,
             default_pt: self.config.font_size,
             shown: false,
@@ -3854,7 +3938,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
         }
-        self.redraw();
+        self.redraw(true);
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
@@ -3967,7 +4051,10 @@ impl ApplicationHandler<UserEvent> for App {
                 if st.viewer.open && st.viewer_owner == Some(id) {
                     st.artifact_due = Some(now + ARTIFACT_SETTLE);
                 }
-                st.window.request_redraw();
+                // A background tab only changes its status: the steady frames draw it.
+                if is_active {
+                    st.window.request_redraw();
+                }
             }
             TermEvent::Title(t) => {
                 st.tabs[index].title_busy = match t.trim_start().chars().next() {
@@ -4007,6 +4094,7 @@ impl ApplicationHandler<UserEvent> for App {
                     st.tabs[index].bell = true;
                     st.window
                         .request_user_attention(Some(winit::window::UserAttentionType::Informational));
+                    st.window.request_redraw();
                 }
             }
             TermEvent::Exit | TermEvent::ChildExit(_) => {
@@ -4038,17 +4126,24 @@ impl ApplicationHandler<UserEvent> for App {
                 // Resized events can arrive late during a drag: the window's current size is the truth.
                 let size = st.window.inner_size();
                 log_line(&format!("resized {}x{} (event {}x{})", size.width, size.height, event_size.width, event_size.height));
+                st.hidden_at = None;
                 if st.renderer.resize(size.width, size.height) || st.renderer.resize(event_size.width, event_size.height) {
                     st.relayout();
-                    self.redraw();
+                    self.redraw(true);
                 }
             }
+            WindowEvent::Moved(_) => {
+                st.min_frame = refresh_period(&st.window);
+                st.hidden_at = None;
+            }
             WindowEvent::ScaleFactorChanged { .. } => {
+                st.min_frame = refresh_period(&st.window);
                 let pt = st.font_pt;
                 st.set_font(pt);
             }
             WindowEvent::Focused(f) => {
                 st.focused = f;
+                st.hidden_at = None;
                 if st.mode().contains(TermMode::FOCUS_IN_OUT) {
                     st.session().write(if f { b"\x1b[I".as_slice() } else { b"\x1b[O".as_slice() });
                 }
@@ -4928,15 +5023,35 @@ impl ApplicationHandler<UserEvent> for App {
                     st.session().write(bytes);
                 }
             }
-            WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::RedrawRequested => self.redraw(false),
             _ => {}
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // A task can end by timeout, with no event and no frame: check at every wake.
+        self.check_status();
         let Some(st) = self.state.as_mut() else {
             return;
         };
+        let was_hidden = st.hidden_handled;
+        st.hidden_handled = st.is_hidden();
+        if st.hidden_handled {
+            if !was_hidden {
+                log_line("window hidden: no frames");
+                // The WebView renders on its own: a hidden one draws nothing either.
+                st.viewer.cover(true);
+            }
+            // No event says the window shows again: poll.
+            let next = st.run_pauses().map_or(Instant::now() + HIDDEN_POLL, |at| at.min(Instant::now() + HIDDEN_POLL));
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+            return;
+        }
+        if was_hidden {
+            log_line("window visible");
+            st.viewer.cover(st.settings_open);
+            st.mark_dirty();
+        }
         if st.artifact_due.is_some_and(|at| at <= Instant::now()) {
             st.update_viewer();
         }
@@ -4948,27 +5063,47 @@ impl ApplicationHandler<UserEvent> for App {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        // 60 fps for UI effects, 30 fps for the backdrop alone, otherwise sleep.
-        let ui = st.tabs.iter().any(|t| t.working() || t.done || t.bell) || st.rename.is_some() || st.accent_fading() || !st.glows.is_empty() || (st.viewer.open && st.viewer.loading);
-        let frame = if ui {
-            Some(FRAME_UI)
-        } else if st.focused && (st.animate_bg || st.cursor_visible) {
-            // The caret breath is slow: the backdrop frame rate is enough.
+        // Glides, scrolls, fades and pending output follow the display. Loops run slow, and not at all
+        // without the focus: its clock stops. Nothing moves: sleep.
+        let transient = st.animating || st.accent_fading() || !st.glows.is_empty();
+        let spinning = st.tabs.iter().any(|t| t.working()) || st.launched_action().is_some() || (st.viewer.open && st.viewer.loading);
+        let breathing = st.tabs.iter().any(|t| t.done || t.bell || t.flashing()) || st.rename.is_some();
+        let frame = if transient {
+            Some(st.min_frame)
+        } else if st.frame_pending {
+            Some(st.frame_floor())
+        } else if !st.focused {
+            None
+        } else if spinning || st.animate_bg || st.cursor_visible {
             Some(FRAME_ANIM)
+        } else if breathing {
+            Some(FRAME_SLOW)
         } else {
             None
         };
         if let Some(frame) = frame {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + frame));
-            if st.last_frame.elapsed() >= frame {
+            let now = Instant::now();
+            let mut wake = st.last_frame + frame;
+            if wake <= now {
                 st.window.request_redraw();
+                wake = now + frame;
             }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next_pause.map_or(wake, |at| at.min(wake))));
         } else if let Some(at) = next_pause {
             event_loop.set_control_flow(ControlFlow::WaitUntil(at));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
+}
+
+/// One refresh of the window's display, or `FRAME_UI` if unknown.
+fn refresh_period(window: &Window) -> Duration {
+    window
+        .current_monitor()
+        .and_then(|m| m.refresh_rate_millihertz())
+        .filter(|&mhz| mhz >= 30_000)
+        .map_or(FRAME_UI, |mhz| Duration::from_micros(1_000_000_000 / mhz as u64))
 }
 
 /// Markers a parent Claude session leaves in the environment. Inherited, they make every child Claude
