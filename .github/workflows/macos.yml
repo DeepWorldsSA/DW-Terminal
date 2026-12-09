@@ -1,0 +1,57 @@
+name: macOS
+
+# Builds and tests the app on macOS for every change of the app, and adds
+# DW-Terminal-macOS.zip to each published release. It never creates a release:
+# the Windows setup stays the asset that /releases/latest serves to the updater.
+on:
+  push:
+    branches: [main]
+    paths: ["src/**", "assets/**", "macos/**", "build.rs", "Cargo.toml", "Cargo.lock", ".github/workflows/macos.yml"]
+  pull_request:
+    paths: ["src/**", "assets/**", "macos/**", "build.rs", "Cargo.toml", "Cargo.lock", ".github/workflows/macos.yml"]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag that gets the app (empty: build only)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked
+
+  app:
+    needs: test
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: sh macos/bundle.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DW-Terminal-macOS
+          path: dist/DW-Terminal-macOS.zip
+      - name: Attach to the release
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/DW-Terminal-macOS.zip --clobber
