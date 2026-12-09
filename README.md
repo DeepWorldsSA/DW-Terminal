@@ -91,6 +91,23 @@ keeps your sessions. Uninstalling keeps your settings and sessions in `%APPDATA%
 `dw-terminal.exe <program> [args]` runs another program instead of Claude, for example
 `dw-terminal.exe pwsh`.
 
+### macOS (experimental)
+
+The macOS build is new and still being tested on real Macs: expect rough edges.
+
+1. Install [Claude Code](https://docs.claude.com/en/docs/claude-code/setup) so that `claude` runs in
+   a terminal.
+2. Download `DW-Terminal-macOS.zip` from the [latest release](../../releases/latest) (macOS 11 or
+   later, Apple silicon and Intel), unzip it and move **DW Terminal** to **Applications**.
+3. The app is not notarized. Before the first open, remove the quarantine in a terminal:
+   `xattr -dr com.apple.quarantine "/Applications/DW Terminal.app"`.
+
+On macOS, `Cmd` replaces `Ctrl` in the shortcuts below (`Cmd+T`, `Cmd+C`, `Cmd+V`, `Cmd+Shift+1`…), and
+`Cmd+1` … `Cmd+9` open a session. `Ctrl+C` always reaches the program. Settings and sessions are in
+`~/Library/Application Support/DWTerminal`. The app only reports a new version: download it again to
+update. Not yet on macOS: ClearType, the built-in viewer for local `.html` files (they open in the
+browser), and the plan usage chip when Claude keeps its token in the Keychain.
+
 ## Updates
 
 The installed version checks GitHub for a new release 20 seconds after start, then every 6 hours.
@@ -128,6 +145,9 @@ Requires Rust 1.85 or later.
 cargo build --release
 cargo build --release --manifest-path installer/Cargo.toml
 ```
+
+On macOS, `sh macos/bundle.sh` builds `target/DW Terminal.app` (universal) and
+`dist/DW-Terminal-macOS.zip`.
 
 The program is `target\release\dw-terminal.exe`. The setup is
 `installer\target\release\dw-terminal-setup.exe`: it embeds the program built by the first command
