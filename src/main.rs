@@ -2046,6 +2046,11 @@ impl State {
             if let Some(t) = self.tabs.iter_mut().find(|t| t.claude_id.as_deref() == Some(id.as_str())) {
                 t.name = s.name;
                 t.mark = s.mark;
+                // The PC that runs the conversation titles it; the others take that title, opened or not.
+                let runs_here = !matches!(t.sync, TabSync::Held(_)) && t.session.as_ref().is_some_and(|x| !x.is_mirror());
+                if let Some(title) = s.title.filter(|x| !runs_here && !x.is_empty() && !is_generic_claude_title(x)) {
+                    t.title = clean_title(&title);
+                }
                 continue;
             }
             let sync_cwd = s.cwd.as_ref().map(|c| c.to_string_lossy().to_string());
@@ -4341,6 +4346,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             TermEvent::Title(t) => {
+                // The frozen copy of a conversation another PC runs has an old title: the shared list has the new one.
+                let held = matches!(st.tabs[index].sync, TabSync::Held(_));
+                if held && !session.is_mirror() {
+                    return;
+                }
                 st.tabs[index].title_busy = match t.trim_start().chars().next() {
                     Some(c) if ('\u{2800}'..='\u{28FF}').contains(&c) => Some(true),
                     Some('✳') => Some(false),
@@ -4348,7 +4358,14 @@ impl ApplicationHandler<UserEvent> for App {
                 };
                 // Claude shows its generic title until a new turn names the topic: keep the restored one.
                 if !is_generic_claude_title(&t) {
-                    st.tabs[index].title = clean_title(&t);
+                    let title = clean_title(&t);
+                    if title != st.tabs[index].title {
+                        st.tabs[index].title = title;
+                        // A new topic goes to the other PCs through the shared list.
+                        if !held {
+                            st.persist();
+                        }
+                    }
                 }
                 if is_active {
                     st.refresh_title();

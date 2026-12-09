@@ -511,7 +511,7 @@ fn normalize(text: &str) -> String {
     let mut lines: Vec<String> = text
         .lines()
         .filter(|l| !l.starts_with("active\t") && !l.is_empty())
-        .map(|l| l.split('\t').take(6).collect::<Vec<_>>().join("\t"))
+        .map(|l| l.split('\t').take(7).collect::<Vec<_>>().join("\t"))
         .collect();
     lines.sort();
     lines.join("\n")
@@ -1835,10 +1835,12 @@ future_key = a=b
     }
 
     #[test]
-    fn normalize_ignores_active_title_and_order() {
+    fn normalize_ignores_active_and_order_not_titles() {
         let a = "active\t0\nid1\tclaude\tC:\\a\t\tnone\t0\tTitle A\nid2\tclaude\tC:\\b\t\tnone\t1\tB\n";
-        let b = "active\t1\nid2\tclaude\tC:\\b\t\tnone\t1\tother\nid1\tclaude\tC:\\a\t\tnone\t0\tTitle\n";
+        let b = "active\t1\nid2\tclaude\tC:\\b\t\tnone\t1\tB\nid1\tclaude\tC:\\a\t\tnone\t0\tTitle A\n";
         assert_eq!(normalize(a), normalize(b));
+        // A new title goes to the other PCs: tabs they have not opened show it too.
+        assert_ne!(normalize(a), normalize(&b.replace("Title A", "Title B")));
         assert_ne!(normalize(a), normalize("active\t0\nid1\tclaude\tC:\\a\t\tnone\t0\t\n"));
     }
 
