@@ -9,6 +9,8 @@ use crate::ui::{Rect, alpha, glyph_centered, inside, rect, text};
 pub const TITLE_H: f32 = 34.0;
 const BUTTON_W: f32 = 46.0;
 const EDGE: f32 = 6.0;
+/// macOS draws the window buttons and handles the resize edges itself.
+const NATIVE_FRAME: bool = cfg!(target_os = "macos");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
@@ -31,7 +33,7 @@ pub struct Chrome {
 impl Chrome {
     pub fn new(w: f32, h: f32, s: f32, sidebar_w: f32) -> Self {
         let th = (TITLE_H * s).round();
-        let bw = (BUTTON_W * s).round();
+        let bw = if NATIVE_FRAME { 0.0 } else { (BUTTON_W * s).round() };
         let buttons = [[w - 3.0 * bw, 0.0, bw, th], [w - 2.0 * bw, 0.0, bw, th], [w - bw, 0.0, bw, th]];
         Self {
             s,
@@ -52,7 +54,7 @@ impl Chrome {
     }
 
     pub fn hit(&self, x: f32, y: f32, maximized: bool) -> Option<Hit> {
-        if !maximized {
+        if !maximized && !NATIVE_FRAME {
             let e = (EDGE * self.s).round();
             let (l, r, t, b) = (x < e, x >= self.w - e, y < e, y >= self.h - e);
             let dir = match (l, r, t, b) {
@@ -107,7 +109,8 @@ pub fn draw(
     );
 
     let line = s.max(1.0).round();
-    for (i, b) in c.buttons.iter().enumerate() {
+    let buttons: &[Rect] = if NATIVE_FRAME { &[] } else { &c.buttons };
+    for (i, b) in buttons.iter().enumerate() {
         let hit = [Hit::Minimize, Hit::Maximize, Hit::Close][i];
         let hot = hover == Some(hit);
         if hot {

@@ -131,7 +131,8 @@ pub fn viewable(link: &str) -> Option<String> {
         return Some(link.to_string());
     }
     let lower = link.to_ascii_lowercase();
-    if (lower.ends_with(".html") || lower.ends_with(".htm")) && std::path::Path::new(link).is_file() {
+    // WKWebView does not load file:// addresses by a plain request: on macOS the browser opens them.
+    if cfg!(windows) && (lower.ends_with(".html") || lower.ends_with(".htm")) && std::path::Path::new(link).is_file() {
         return Some(format!("file:///{}", link.replace('\\', "/")));
     }
     None
@@ -431,6 +432,9 @@ mod tests {
         assert_eq!(viewable(a).as_deref(), Some(a));
         assert_eq!(viewable("https://example.com/page"), None);
         assert_eq!(viewable(r"C:\nowhere\missing.html"), None);
+        if !cfg!(windows) {
+            return;
+        }
         let file = std::env::temp_dir().join("dwt_viewer_test.html");
         std::fs::write(&file, "<p>ok</p>").unwrap();
         let shown = viewable(&file.to_string_lossy()).expect("local page");

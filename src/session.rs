@@ -136,10 +136,14 @@ impl Session {
             working_directory: cwd.or_else(|| std::env::current_dir().ok()),
             drain_on_exit: false,
             env,
+            #[cfg(windows)]
             escape_args: true,
         };
         let pty = tty::new(&options, window_size(cols, rows, cell_w, cell_h), 0)?;
+        #[cfg(windows)]
         let pid = pty.child_watcher().pid().map(|p| p.get());
+        #[cfg(unix)]
+        let pid = Some(pty.child().id());
         let config = Config {
             scrolling_history: 20_000,
             ..Config::default()
@@ -182,6 +186,11 @@ impl Drop for Session {
     fn drop(&mut self) {
         // Stops the I/O thread; dropping the PTY then closes ConPTY and ends the child.
         if let Backend::Pty(sender) = &self.backend {
+            // A stopped child ignores the SIGHUP of the PTY drop, which then waits on it forever.
+            #[cfg(unix)]
+            if let Some(pid) = self.pid {
+                crate::process::set_suspended(pid, false);
+            }
             let _ = sender.send(Msg::Shutdown);
         }
     }

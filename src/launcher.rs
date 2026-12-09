@@ -20,7 +20,7 @@ impl Preset {
             Preset::New => "New session",
             Preset::Continue => "Continue last conversation",
             Preset::Resume => "Resume a conversation…",
-            Preset::Shell => "PowerShell",
+            Preset::Shell => crate::actions::SHELL_NAME,
         }
     }
 
@@ -29,7 +29,7 @@ impl Preset {
             Preset::New => "claude",
             Preset::Continue => "--continue",
             Preset::Resume => "--resume",
-            Preset::Shell => "pwsh",
+            Preset::Shell => crate::actions::SHELL_SHORT,
         }
     }
 }

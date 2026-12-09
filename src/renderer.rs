@@ -71,8 +71,8 @@ impl Renderer {
     /// Main thread only: winit hides the raw window handle from other threads.
     pub fn create_surface(window: Arc<Window>) -> (wgpu::Instance, wgpu::Surface<'static>) {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        // DX12 only: probing Vulkan and GL costs startup time.
-        desc.backends = wgpu::Backends::DX12;
+        // One backend per OS: probing Vulkan and GL costs startup time.
+        desc.backends = if cfg!(target_os = "macos") { wgpu::Backends::METAL } else { wgpu::Backends::DX12 };
         let instance = wgpu::Instance::new(desc);
         let surface = instance.create_surface(window).expect("create surface");
         crate::log_line("  gpu surface created");
@@ -91,7 +91,7 @@ impl Renderer {
             force_fallback_adapter: false,
             ..Default::default()
         }))
-        .expect("no DX12 adapter");
+        .expect("no GPU adapter");
         crate::log_line("  gpu adapter");
         let subpixel = adapter.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING);
         let descriptor = wgpu::DeviceDescriptor {

@@ -105,13 +105,13 @@ pub fn is_claude(program: &str) -> bool {
 
 /// Claude stores the transcripts of a folder in ~/.claude/projects/<path with every non-alphanumeric char as '-'>.
 pub fn project_dir(cwd: &Path) -> Option<PathBuf> {
-    let home = std::env::var_os("USERPROFILE")?;
+    let home = crate::config::home_dir()?;
     let slug: String = cwd
         .to_string_lossy()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    Some(PathBuf::from(home).join(".claude").join("projects").join(slug))
+    Some(home.join(".claude").join("projects").join(slug))
 }
 
 /// A conversation exists once Claude wrote its transcript (after the first message).

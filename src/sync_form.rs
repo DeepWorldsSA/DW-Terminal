@@ -72,10 +72,25 @@ fn js(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_default().replace("</", "<\\/")
 }
 
+#[cfg(windows)]
+fn computer_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_default()
+}
+
+/// The name set in System Settings > General > Sharing.
+#[cfg(not(windows))]
+fn computer_name() -> String {
+    std::process::Command::new("/usr/sbin/scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
 impl Form {
     pub fn open(window: &Window, proxy: &EventLoopProxy<UserEvent>, r: Rect, theme: &Colors) -> Option<Self> {
         let mut context = WebContext::new(crate::config::data_dir().map(|d| d.join("WebViewSync")));
-        let device = std::env::var("COMPUTERNAME").unwrap_or_default();
+        let device = computer_name();
         let html = HTML
             .replace("__BG__", &theme.bg)
             .replace("__FG__", &theme.fg)

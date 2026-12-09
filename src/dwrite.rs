@@ -1,7 +1,11 @@
+#[cfg(windows)]
 use std::collections::HashMap;
+#[cfg(windows)]
 use std::mem::ManuallyDrop;
 
+#[cfg(windows)]
 use windows::Win32::Graphics::DirectWrite::*;
+#[cfg(windows)]
 use windows::core::{Interface, PCWSTR};
 
 /// A rasterized glyph. `left`/`top` are relative to the pen position on the baseline (top < 0 above it).
@@ -16,6 +20,7 @@ pub struct Bitmap {
 
 /// Glyph rasterizer on DirectWrite, the engine of Windows Terminal: hinting, ClearType filtering
 /// and the system text settings come from Windows itself.
+#[cfg(windows)]
 pub struct DWrite {
     factory: IDWriteFactory2,
     collection: IDWriteFontCollection,
@@ -28,6 +33,7 @@ pub struct DWrite {
 pub const BOLD: u8 = 1;
 pub const ITALIC: u8 = 2;
 
+#[cfg(windows)]
 impl DWrite {
     pub fn new() -> Option<Self> {
         unsafe {
@@ -158,6 +164,25 @@ impl DWrite {
                 rgba,
             })
         }
+    }
+}
+
+/// No DirectWrite: `new` gives None and the cosmic-text path rasterizes every glyph.
+#[cfg(not(windows))]
+pub struct DWrite {
+    pub gamma: f32,
+    pub contrast: f32,
+    pub gray_contrast: f32,
+}
+
+#[cfg(not(windows))]
+impl DWrite {
+    pub fn new() -> Option<Self> {
+        None
+    }
+
+    pub fn glyph(&mut self, _families: &[&str], _c: char, _style: u8, _px: f32, _cleartype: bool) -> Option<Bitmap> {
+        None
     }
 }
 

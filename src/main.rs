@@ -33,6 +33,7 @@ mod ui;
 mod update;
 mod usage;
 mod viewer;
+#[cfg(windows)]
 mod visibility;
 
 use std::sync::Arc;
@@ -51,6 +52,9 @@ use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+#[cfg(target_os = "macos")]
+use winit::platform::macos::WindowAttributesExtMacOS;
+#[cfg(windows)]
 use winit::platform::windows::WindowAttributesExtWindows;
 use winit::window::{CursorIcon, Window, WindowId};
 
@@ -566,6 +570,7 @@ fn start_session(proxy: &EventLoopProxy<UserEvent>, sync: &sync::Handle, tab: &m
 
 /// CreateProcess runs only .exe files, and npm installs Claude Code as `claude.cmd`.
 /// Returns the program to run and the arguments that go before the tab's own.
+#[cfg(windows)]
 fn resolve_program(program: &str) -> (String, Vec<String>) {
     let plain = (program.to_string(), Vec::new());
     if std::path::Path::new(program).extension().is_some() {
@@ -592,7 +597,14 @@ fn resolve_program(program: &str) -> (String, Vec<String>) {
     ("cmd.exe".to_string(), vec!["/d".to_string(), "/c".to_string(), text(dir.join(format!("{program}.cmd")))])
 }
 
+/// execvp finds scripts and links on the PATH itself.
+#[cfg(not(windows))]
+fn resolve_program(program: &str) -> (String, Vec<String>) {
+    (program.to_string(), Vec::new())
+}
+
 /// The file an npm `.cmd` shim runs: its last quoted path under `%dp0%`, when that file exists.
+#[cfg(windows)]
 fn shim_target(dir: &std::path::Path, shim: &std::path::Path) -> Option<std::path::PathBuf> {
     let body = std::fs::read_to_string(shim).ok()?;
     body.split('"')
@@ -603,12 +615,40 @@ fn shim_target(dir: &std::path::Path, shim: &std::path::Path) -> Option<std::pat
 }
 
 /// PowerShell 7 when it is installed, else Windows PowerShell, which every Windows has.
+#[cfg(windows)]
 fn shell_program() -> &'static str {
     let found = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("pwsh.exe").is_file()));
     if found { "pwsh" } else { "powershell" }
 }
 
+/// The login shell of the user.
+#[cfg(not(windows))]
+fn shell_program() -> &'static str {
+    static SHELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SHELL.get_or_init(|| std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/zsh".into()))
+}
+
+/// Arguments of a plain interactive shell tab.
+#[cfg(windows)]
+const SHELL_ARGS: &[&str] = &["-NoLogo"];
+#[cfg(not(windows))]
+const SHELL_ARGS: &[&str] = &["-l"];
+
 /// A shell that says Claude Code is missing and how to install it.
+#[cfg(not(windows))]
+fn missing_claude_args() -> Vec<String> {
+    let script = concat!(
+        "printf '\\n  \\033[33mClaude Code is not installed on this Mac.\\033[0m\\n';",
+        "printf '  Install it:  curl -fsSL https://claude.ai/install.sh | bash\\n';",
+        "printf '  or with npm: npm install -g @anthropic-ai/claude-code\\n';",
+        "printf '  Then restart DW Terminal.\\n\\n';",
+        "exec \"${SHELL:-/bin/zsh}\" -l"
+    );
+    ["-l", "-c", script].map(String::from).to_vec()
+}
+
+/// A shell that says Claude Code is missing and how to install it.
+#[cfg(windows)]
 fn missing_claude_args() -> Vec<String> {
     let script = concat!(
         "Write-Host ''; Write-Host '  Claude Code is not installed on this PC.' -ForegroundColor Yellow; ",
@@ -672,6 +712,28 @@ struct App {
     sync: sync::Handle,
     sync_backlog: Vec<sync::SyncEvent>,
     live: live::Handle,
+    /// `shutdown` ran: macOS can end the loop twice (window close, then Quit).
+    shut_down: bool,
+}
+
+impl App {
+    /// Last steps before the process ends.
+    fn shutdown(&mut self) {
+        if std::mem::replace(&mut self.shut_down, true) {
+            return;
+        }
+        if let Some(st) = self.state.as_ref() {
+            st.window.set_visible(false);
+        }
+        // Last upload and lease release, capped: the exit never waits on the network for long.
+        self.sync.flush(Duration::from_secs(2));
+        // Frozen children would survive the console close as suspended zombies.
+        if let Some(st) = self.state.as_mut() {
+            for t in &mut st.tabs {
+                t.thaw();
+            }
+        }
+    }
 }
 
 struct State {
@@ -835,6 +897,9 @@ struct State {
     animating: bool,
     hidden: bool,
     hidden_at: Option<Instant>,
+    /// Fully covered or on another Space, as macOS reports it.
+    #[cfg(not(windows))]
+    occluded: bool,
     /// Animation clock, in seconds. It stops without the focus: every loop freezes.
     clock: f32,
     /// `hidden` as the frame pacing last handled it: redraws can change `hidden` in between.
@@ -934,10 +999,22 @@ impl State {
         self.hidden = size.width == 0
             || size.height == 0
             || self.window.is_minimized() == Some(true)
-            || (!self.focused && self.hwnd().is_some_and(|h| visibility::hidden(h, self.window.is_maximized())));
+            || (!self.focused && self.covered());
         self.hidden
     }
 
+    #[cfg(windows)]
+    fn covered(&self) -> bool {
+        self.hwnd().is_some_and(|h| visibility::hidden(h, self.window.is_maximized()))
+    }
+
+    /// macOS reports occlusion itself (WindowEvent::Occluded).
+    #[cfg(not(windows))]
+    fn covered(&self) -> bool {
+        self.occluded
+    }
+
+    #[cfg(windows)]
     fn hwnd(&self) -> Option<windows_sys::Win32::Foundation::HWND> {
         use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
         match self.window.window_handle().ok()?.as_raw() {
@@ -946,8 +1023,14 @@ impl State {
         }
     }
 
+    /// macOS: a dropped WebView gives the first responder back to the window, and the viewer hands
+    /// it back on hide (focus_parent). Activating the window here would steal it from other apps.
+    #[cfg(not(windows))]
+    fn take_focus(&self) {}
+
     /// Gives the keyboard back to the window after a WebView closed or hid. Without it no window
     /// has the focus, and Windows plays its error sound on every key.
+    #[cfg(windows)]
     fn take_focus(&self) {
         use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
         if let Ok(h) = self.window.window_handle()
@@ -3490,7 +3573,7 @@ impl State {
         let cwd = a.cwd.clone().filter(|p| p.is_dir()).or_else(|| app.cwd.map(std::path::Path::to_path_buf));
         let (program, once) = match a.program {
             actions::Program::Claude => ("claude", vec![a.command.trim().to_string()]),
-            actions::Program::PowerShell => (shell_program(), actions::powershell_args(&a.command)),
+            actions::Program::PowerShell => (shell_program(), actions::shell_args(&a.command)),
         };
         let before = self.tabs.len();
         let id = self.next_id;
@@ -3568,14 +3651,14 @@ fn action_key(key: PhysicalKey) -> Option<usize> {
 fn action_meta(a: &actions::Action) -> String {
     let program = match a.program {
         actions::Program::Claude => "claude",
-        actions::Program::PowerShell => "pwsh",
+        actions::Program::PowerShell => actions::SHELL_SHORT,
     };
     if a.target == actions::Target::Current {
         return format!("{program} · this tab");
     }
     let folder = a.cwd.as_deref().map(|p| {
         let parts: Vec<String> = p.components().rev().take(2).map(|c| c.as_os_str().to_string_lossy().trim_end_matches('\\').to_string()).collect();
-        parts.into_iter().rev().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\\")
+        parts.into_iter().rev().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(std::path::MAIN_SEPARATOR_STR)
     });
     match folder {
         Some(f) if !f.is_empty() => format!("{program} · {f}"),
@@ -3588,7 +3671,7 @@ fn action_summary(a: &actions::Action) -> String {
     let place = match (a.target, a.program) {
         (actions::Target::Current, _) => "Current tab",
         (_, actions::Program::Claude) => "New Claude tab",
-        (_, actions::Program::PowerShell) => "New PowerShell tab",
+        (_, actions::Program::PowerShell) => if cfg!(windows) { "New PowerShell tab" } else { "New shell tab" },
     };
     format!("{place} · {}", a.command.lines().next().unwrap_or(""))
 }
@@ -3988,21 +4071,29 @@ impl ApplicationHandler<UserEvent> for App {
             .with_active(std::env::var_os("DWTERM_BACKGROUND").is_none())
             .with_inner_size(LogicalSize::new(1320.0, 800.0))
             .with_theme(Some(winit::window::Theme::Dark))
-            .with_decorations(false)
-            .with_undecorated_shadow(false)
             .with_window_icon(app_icon())
-            .with_taskbar_icon(app_icon())
             .with_visible(true);
+        #[cfg(windows)]
+        let attrs = attrs.with_decorations(false).with_undecorated_shadow(false).with_taskbar_icon(app_icon());
+        // Native frame for the traffic lights, rounded corners and resizing: macOS has no drag_resize_window.
+        #[cfg(target_os = "macos")]
+        let attrs = attrs.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true);
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
         log_line("window");
 
         // GPU init is the longest step: run it in parallel with fonts and the child process.
         let (instance, surface) = Renderer::create_surface(window.clone());
-        let gpu = std::thread::spawn({
+        let gpu = {
             let window = window.clone();
             let size = window.inner_size();
             move || Renderer::new(instance, surface, window, size)
-        });
+        };
+        // Metal wants its layer configured on the main thread: there the renderer starts at join time.
+        #[cfg(not(target_os = "macos"))]
+        let gpu = {
+            let thread = std::thread::spawn(gpu);
+            move || thread.join().expect("gpu thread")
+        };
 
         let scale = window.scale_factor() as f32;
         let glyphs = GlyphCache::new(font_px(self.config.font_size, scale), self.config.font.as_deref());
@@ -4062,7 +4153,7 @@ impl ApplicationHandler<UserEvent> for App {
         // Start the child before waiting on the GPU: it boots in parallel.
         start_session(&self.event_proxy, &self.sync, &mut tabs[active], cols, rows, glyphs.cell_w, glyphs.cell_h);
         log_line("pty");
-        let renderer = gpu.join().expect("gpu thread");
+        let renderer = gpu();
         let mut glyphs = glyphs;
         glyphs.set_cleartype(renderer.subpixel && self.config.cleartype);
         log_line("gpu");
@@ -4194,6 +4285,8 @@ impl ApplicationHandler<UserEvent> for App {
             animating: false,
             hidden: false,
             hidden_at: None,
+            #[cfg(not(windows))]
+            occluded: false,
             hidden_handled: false,
             clock: 0.0,
             font_pt: self.config.font_size,
@@ -4441,6 +4534,12 @@ impl ApplicationHandler<UserEvent> for App {
                 st.min_frame = refresh_period(&st.window);
                 st.hidden_at = None;
             }
+            #[cfg(not(windows))]
+            WindowEvent::Occluded(occluded) => {
+                st.occluded = occluded;
+                st.hidden_at = None;
+                st.mark_dirty();
+            }
             WindowEvent::ScaleFactorChanged { .. } => {
                 st.min_frame = refresh_period(&st.window);
                 let pt = st.font_pt;
@@ -4475,8 +4574,8 @@ impl ApplicationHandler<UserEvent> for App {
                                 }
                             }
                         }
-                        Key::Character(c) if m.control_key() && c.eq_ignore_ascii_case("a") => st.rename_selected = true,
-                        Key::Character(c) if m.control_key() && c.eq_ignore_ascii_case("v") => {
+                        Key::Character(c) if input::primary(m) && c.eq_ignore_ascii_case("a") => st.rename_selected = true,
+                        Key::Character(c) if input::primary(m) && c.eq_ignore_ascii_case("v") => {
                             let pasted = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
                             if let Some((_, b)) = st.rename.as_mut() {
                                 if selected {
@@ -4488,7 +4587,7 @@ impl ApplicationHandler<UserEvent> for App {
                         // Arrows drop the selection and leave the caret at the end.
                         Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::Home | NamedKey::End) => {}
                         // Printable input, Space included, replaces a selected name.
-                        _ if !m.control_key() && event.text.as_ref().is_some_and(|t| t.chars().any(|c| !c.is_control())) => {
+                        _ if !input::primary(m) && event.text.as_ref().is_some_and(|t| t.chars().any(|c| !c.is_control())) => {
                             if let (Some(t), Some((_, b))) = (event.text.as_ref(), st.rename.as_mut()) {
                                 if selected {
                                     b.clear();
@@ -4515,8 +4614,8 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     return;
                 }
-                // Ctrl+T: new session, before the child app sees the key.
-                if m.control_key() && !m.alt_key() {
+                // Ctrl+T (Cmd+T on macOS): new session, before the child app sees the key.
+                if input::primary(m) && !m.alt_key() {
                     if let Key::Character(c) = &event.logical_key {
                         if c.eq_ignore_ascii_case("t") && !st.settings_open {
                             return st.spawn_tab(ctx.proxy, ctx.program, ctx.args, ctx.cwd);
@@ -4531,7 +4630,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 // Ctrl+C copies a selection, else reaches the app as an interrupt.
                 // Ctrl+V pastes clipboard text, else reaches the app (Claude pastes images itself).
-                if m.control_key() && !m.shift_key() && !m.alt_key() {
+                if input::primary(m) && !m.shift_key() && !m.alt_key() {
                     if let Key::Character(c) = &event.logical_key {
                         // Ctrl+A selects the text of Claude's prompt (Claude itself has no selection).
                         if c.eq_ignore_ascii_case("a") && persist::is_claude(&st.tabs[st.active].launch.program) {
@@ -4563,7 +4662,7 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
                 // Ctrl+Shift+1..9 runs the action of that tile. Physical key: the digit row on any layout.
-                if m.control_key() && m.shift_key() && !m.alt_key() {
+                if input::primary(m) && m.shift_key() && !m.alt_key() {
                     if let Some(i) = action_key(event.physical_key) {
                         // A held key must not launch the action again.
                         if i < st.actions.len() && !event.repeat {
@@ -4574,7 +4673,7 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
                 // Terminal shortcuts take priority over the child app.
-                if m.control_key() && m.shift_key() {
+                if input::primary(m) && m.shift_key() {
                     if let Key::Character(c) = &event.logical_key {
                         match c.to_ascii_lowercase().as_str() {
                             "v" => {
@@ -4619,7 +4718,9 @@ impl ApplicationHandler<UserEvent> for App {
                     let next = if m.shift_key() { (pos + n - 1) % n } else { (pos + 1) % n };
                     return st.activate(order[next]);
                 }
-                if m.alt_key() && !m.control_key() {
+                // Alt+1..9 (Cmd+1..9 on macOS, where Option types characters) opens that session.
+                let tab_digit = if cfg!(target_os = "macos") { m.super_key() && !m.shift_key() } else { m.alt_key() && !m.control_key() };
+                if tab_digit {
                     if let Key::Character(c) = &event.logical_key {
                         if let Some(d) = c.chars().next().and_then(|c| c.to_digit(10)).filter(|d| *d >= 1) {
                             if let Some(&i) = display_order(&st.tabs).get(d as usize - 1) {
@@ -4629,7 +4730,7 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                     }
                 }
-                if m.control_key() && !m.alt_key() {
+                if input::primary(m) && !m.alt_key() {
                     match &event.logical_key {
                         Key::Character(c) if c == "=" || c == "+" => return st.set_font(st.font_pt + 1.0),
                         Key::Character(c) if c == "-" && !m.shift_key() => return st.set_font(st.font_pt - 1.0),
@@ -4954,7 +5055,7 @@ impl ApplicationHandler<UserEvent> for App {
                                     st.spawn_tab(&self.event_proxy, &self.program, &args, base.as_deref());
                                 }
                                 launcher::Preset::Shell => {
-                                    st.spawn_tab(&self.event_proxy, shell_program(), &["-NoLogo".to_string()], base.as_deref())
+                                    st.spawn_tab(&self.event_proxy, shell_program(), &SHELL_ARGS.iter().map(|a| a.to_string()).collect::<Vec<_>>(), base.as_deref())
                                 }
                             }
                         }
@@ -5355,6 +5456,18 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
+    /// Quit from the menu or the Dock (Cmd+Q) sends no CloseRequested on macOS, and AppKit ends
+    /// the process without returning from run_app.
+    #[cfg(target_os = "macos")]
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if !self.shut_down
+            && let Some(st) = self.state.as_mut()
+        {
+            st.persist();
+        }
+        self.shutdown();
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // A task can end by timeout, with no event and no frame: check at every wake.
         self.check_status();
@@ -5451,6 +5564,54 @@ const PARENT_SESSION_VARS: [&str; 11] = [
     "CLAUDE_CODE_EXECPATH",
 ];
 
+/// The PATH of the login shell. An app opened from the Finder or the Dock gets only
+/// /usr/bin:/bin:/usr/sbin:/sbin, where neither claude nor node is.
+#[cfg(target_os = "macos")]
+fn login_path() -> Option<String> {
+    // Started from a terminal: the PATH is already the user's.
+    if std::env::var_os("TERM").is_some() {
+        return None;
+    }
+    let path = shell_path().or_else(|| std::env::var("PATH").ok()).unwrap_or_default();
+    // The usual install folders of Claude Code and Homebrew, when the rc files do not add them.
+    let mut dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path).collect();
+    let home = config::home_dir();
+    let extra = [home.map(|h| h.join(".local").join("bin")), Some("/opt/homebrew/bin".into()), Some("/usr/local/bin".into())];
+    for dir in extra.into_iter().flatten() {
+        if dir.is_dir() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    std::env::join_paths(dirs).ok()?.into_string().ok()
+}
+
+/// What the login shell prints for $PATH, in 3 s at most.
+#[cfg(target_os = "macos")]
+fn shell_path() -> Option<String> {
+    use std::process::{Command, Stdio};
+    const MARK: &str = "__DWTERM_PATH__";
+    // Interactive too: most users extend the PATH in .zshrc. The marks skip what the rc files print.
+    let mut child = Command::new(shell_program())
+        .args(["-ilc", &format!("printf '{MARK}%s{MARK}' \"$PATH\"")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while child.try_wait().ok()?.is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let out = child.wait_with_output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split(MARK).nth(1).filter(|p| !p.is_empty()).map(str::to_string)
+}
+
 fn main() {
     // Run by Claude as a hook: no window, nothing printed.
     if std::env::args().nth(1).as_deref() == Some(hook::ARG) {
@@ -5461,6 +5622,24 @@ fn main() {
     for var in PARENT_SESSION_VARS {
         // SAFETY: single-threaded here, before any thread or child process exists.
         unsafe { std::env::remove_var(var) };
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(path) = login_path() {
+        // SAFETY: single-threaded here, before any thread or child process exists.
+        unsafe { std::env::set_var("PATH", path) };
+    }
+    // The Finder gives no locale: without one, shells and Claude read accented input as bytes.
+    #[cfg(target_os = "macos")]
+    if ["LANG", "LC_ALL", "LC_CTYPE"].iter().all(|v| std::env::var_os(v).is_none()) {
+        // SAFETY: single-threaded here, before any thread or child process exists.
+        unsafe { std::env::set_var("LANG", "en_US.UTF-8") };
+    }
+    // The Finder starts apps in "/": sessions without a folder start in the user folder instead.
+    #[cfg(target_os = "macos")]
+    if std::env::current_dir().is_ok_and(|d| d == std::path::Path::new("/"))
+        && let Some(home) = config::home_dir()
+    {
+        let _ = std::env::set_current_dir(home);
     }
     let mut argv = std::env::args().skip(1);
     let program = argv.next().unwrap_or_else(|| "claude".to_string());
@@ -5491,19 +5670,10 @@ fn main() {
         sync: sync_handle,
         sync_backlog: Vec::new(),
         live: live_handle,
+        shut_down: false,
     };
     let _ = event_loop.run_app(&mut app);
-    if let Some(st) = app.state.as_ref() {
-        st.window.set_visible(false);
-    }
-    // Last upload and lease release, capped: the exit never waits on the network for long.
-    app.sync.flush(Duration::from_secs(2));
-    // Frozen children would survive the console close as suspended zombies.
-    if let Some(st) = app.state.as_mut() {
-        for t in &mut st.tabs {
-            t.thaw();
-        }
-    }
+    app.shutdown();
     // ConPTY teardown can block; the OS reclaims everything.
     std::process::exit(0);
 }
@@ -5511,6 +5681,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     #[test]
+    #[cfg(windows)]
     fn npm_shim_target() {
         let dir = std::env::temp_dir().join(format!("dw-shim-{}", std::process::id()));
         let bin = dir.join("node_modules").join("@anthropic-ai").join("claude-code").join("bin");

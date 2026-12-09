@@ -16,6 +16,8 @@ pub const SECTION: f32 = 18.0;
 pub const RADIUS: f32 = 8.0;
 const HANDLE: f32 = 5.0;
 const LEFT_PAD: f32 = 8.0;
+/// Room above the panel for the macOS window buttons, in logical px.
+const TOP_INSET: f32 = if cfg!(target_os = "macos") { 24.0 } else { 0.0 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
@@ -162,9 +164,10 @@ impl Layout {
         let section = (SECTION * s).round();
         let button_h = cell_h + 2.0 * inner;
         let full_w = width - left - margin;
-        let button = [left, margin, full_w, button_h];
+        let top = margin + (TOP_INSET * s).round();
+        let button = [left, top, full_w, button_h];
         let settings = [left, height - margin - button_h, full_w, button_h];
-        let label_y = margin + button_h + section;
+        let label_y = top + button_h + section;
         let item_h = cell_h + 2.0 * inner;
         let list_top = label_y + cell_h + gap;
         // Action tiles: a grid of two lines each (name, then program and folder), in a block that

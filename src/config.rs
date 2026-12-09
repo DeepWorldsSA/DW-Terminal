@@ -251,8 +251,20 @@ pub fn write(key: &str, value: &str) {
 }
 
 /// %APPDATA%\DWTerminal: settings and saved sessions.
+#[cfg(windows)]
 pub fn data_dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("DWTerminal"))
+}
+
+/// ~/Library/Application Support/DWTerminal: settings and saved sessions.
+#[cfg(not(windows))]
+pub fn data_dir() -> Option<PathBuf> {
+    home_dir().map(|h| h.join("Library").join("Application Support").join("DWTerminal"))
+}
+
+/// The user folder: Claude keeps ~/.claude there.
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
 }
 
 /// Moves the data of the former name (ClaudeTerm) to the current folder, once.

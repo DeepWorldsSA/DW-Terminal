@@ -1,9 +1,8 @@
 // Plan usage for the mode bar chip. Source: the endpoint behind Claude Code's /usage, polled every
 // 5 minutes with the user's Claude OAuth token, plus the usage notices Claude prints.
 use std::io::Write;
-use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -13,7 +12,6 @@ use crate::session::UserEvent;
 
 const URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const POLL: Duration = Duration::from_secs(5 * 60);
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// The setting: when false, the poll thread stays idle and sends nothing.
 pub static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -90,7 +88,7 @@ fn number_field(json: &str, key: &str) -> Option<u64> {
 fn credentials_file() -> Option<PathBuf> {
     let dir = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".claude")))?;
+        .or_else(|| crate::config::home_dir().map(|h| h.join(".claude")))?;
     Some(dir.join(".credentials.json"))
 }
 
@@ -107,14 +105,12 @@ fn token() -> Option<String> {
 
 fn fetch() -> Option<Usage> {
     let token = token()?;
-    let curl = std::env::var_os("SystemRoot").map_or(PathBuf::from("curl.exe"), |r| PathBuf::from(r).join("System32").join("curl.exe"));
     // The token goes through stdin ("-H @-"): it never shows on a command line.
-    let mut child = Command::new(curl)
+    let mut child = crate::process::curl()
         .args(["-s", "--max-time", "15", "-H", "@-", "-H", "anthropic-beta: oauth-2025-04-20", URL])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .ok()?;
     child.stdin.take()?.write_all(format!("Authorization: Bearer {token}\n").as_bytes()).ok()?;

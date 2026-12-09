@@ -1,4 +1,4 @@
-//! User actions: a command run in a new tab (Claude or PowerShell) or typed into the current tab.
+//! User actions: a command run in a new tab (Claude or a shell) or typed into the current tab.
 //! Stored in %APPDATA%\DWTerminal\actions.txt, one action per line, on this PC only.
 use std::path::PathBuf;
 
@@ -108,13 +108,32 @@ pub fn from_sync_value(value: &str) -> Option<Vec<Action>> {
     serde_json::from_str::<String>(value).ok().map(|t| decode(&t))
 }
 
+/// The shell of `Program::PowerShell` as the UI names it.
+pub const SHELL_NAME: &str = if cfg!(windows) { "PowerShell" } else { "Shell" };
+/// Short form, on action tiles and the launcher.
+pub const SHELL_SHORT: &str = if cfg!(windows) { "pwsh" } else { "shell" };
+
+/// Shell arguments that run `command` once and keep the shell open.
+#[cfg(windows)]
+pub fn shell_args(command: &str) -> Vec<String> {
+    powershell_args(command)
+}
+
+/// The command goes as one argument, so quotes and spaces stay intact; `exec` then keeps a login shell.
+#[cfg(not(windows))]
+pub fn shell_args(command: &str) -> Vec<String> {
+    vec!["-l".into(), "-c".into(), format!("{command}\nexec \"${{SHELL:-/bin/zsh}}\" -l")]
+}
+
 /// PowerShell arguments that run `command` once and keep the shell open.
 /// -EncodedCommand (UTF-16LE, base64) keeps quotes and paths with spaces intact.
+#[cfg(windows)]
 pub fn powershell_args(command: &str) -> Vec<String> {
     let utf16: Vec<u8> = command.encode_utf16().flat_map(u16::to_le_bytes).collect();
     vec!["-NoLogo".into(), "-NoExit".into(), "-EncodedCommand".into(), base64(&utf16)]
 }
 
+#[cfg(windows)]
 fn base64(bytes: &[u8]) -> String {
     const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -162,6 +181,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn powershell_keeps_quotes_and_spaces() {
         let cmd = r#"Write-Output "a  b"; Split-Path "C:\Program Files\x y.txt" -Leaf"#;
         let args = powershell_args(cmd);
@@ -170,6 +190,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn base64_matches_powershell() {
         assert_eq!(base64(b""), "");
         assert_eq!(base64(b"f"), "Zg==");

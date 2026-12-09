@@ -26,8 +26,17 @@ fn csi_tilde(code: u8, m: ModifiersState) -> Vec<u8> {
     }
 }
 
+/// The modifier of app shortcuts: Cmd on macOS, Ctrl elsewhere.
+pub fn primary(m: ModifiersState) -> bool {
+    if cfg!(target_os = "macos") { m.super_key() } else { m.control_key() }
+}
+
 /// Encode a key press as the byte sequence an xterm-compatible app expects.
 pub fn encode_key(event: &KeyEvent, m: ModifiersState, mode: TermMode) -> Option<Vec<u8>> {
+    // Cmd belongs to the app on macOS: a Cmd shortcut the app does not use types nothing.
+    if cfg!(target_os = "macos") && m.super_key() {
+        return None;
+    }
     let app_cursor = mode.contains(TermMode::APP_CURSOR);
     let alt_prefix = |mut v: Vec<u8>| {
         if m.alt_key() && !m.control_key() {
@@ -103,6 +112,10 @@ pub fn encode_key(event: &KeyEvent, m: ModifiersState, mode: TermMode) -> Option
             let text = event.text.as_ref().map(|t| t.to_string()).unwrap_or_else(|| s.to_string());
             if text.is_empty() {
                 return None;
+            }
+            // Option composes characters on macOS ({ [ | \ ~ on French layouts): send them as typed.
+            if cfg!(target_os = "macos") {
+                return Some(text.into_bytes());
             }
             alt_prefix(text.into_bytes())
         }

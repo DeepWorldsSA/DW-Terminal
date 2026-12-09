@@ -1,10 +1,12 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent, Weight, fontdb};
 
 pub const ATLAS_SIZE: u32 = 2048;
 
 // Loading only these files keeps startup fast. A full system scan costs hundreds of ms.
+#[cfg(windows)]
 const FONT_FILES: &[&str] = &[
     "CascadiaMono.ttf",
     "consola.ttf",
@@ -17,14 +19,47 @@ const FONT_FILES: &[&str] = &[
     "msgothic.ttc",
     "malgun.ttf",
 ];
+#[cfg(not(windows))]
+const FONT_FILES: &[&str] = &[
+    "Menlo.ttc",
+    "SFNSMono.ttf",
+    "SFNSMonoItalic.ttf",
+    "Apple Symbols.ttf",
+    "Apple Color Emoji.ttc",
+    "AppleSDGothicNeo.ttc",
+    "Hiragino Sans GB.ttc",
+    "SFNS.ttf",
+];
+
+/// Terminal families in order of preference, when the settings name none or a missing one.
+#[cfg(windows)]
+const DEFAULT_FAMILIES: &[&str] = &["Cascadia Mono", "Consolas"];
+#[cfg(not(windows))]
+const DEFAULT_FAMILIES: &[&str] = &["SF Mono", "Menlo"];
+
+/// Monochrome symbols (✳, ⏺) that the terminal font lacks.
+#[cfg(windows)]
+const SYMBOL_FAMILY: &str = "Segoe UI Symbol";
+#[cfg(not(windows))]
+const SYMBOL_FAMILY: &str = "Apple Symbols";
+
+#[cfg(windows)]
+fn font_dirs() -> Vec<PathBuf> {
+    let system = std::env::var("WINDIR").map_or(PathBuf::from("C:\\Windows\\Fonts"), |w| PathBuf::from(w).join("Fonts"));
+    let user = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Microsoft").join("Windows").join("Fonts"));
+    std::iter::once(system).chain(user).collect()
+}
+
+#[cfg(not(windows))]
+fn font_dirs() -> Vec<PathBuf> {
+    let user = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library").join("Fonts"));
+    ["/System/Library/Fonts", "/Library/Fonts"].into_iter().map(PathBuf::from).chain(user).collect()
+}
 
 /// Loads only the font files whose name contains the family name (spaces removed).
-fn load_matching(db: &mut fontdb::Database, family: &str, system_dir: &str) {
+fn load_matching(db: &mut fontdb::Database, family: &str, dirs: &[PathBuf]) {
     let key: String = family.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
-    let user_dir = std::env::var("LOCALAPPDATA")
-        .map(|d| format!("{d}\\Microsoft\\Windows\\Fonts"))
-        .unwrap_or_default();
-    for dir in [system_dir, user_dir.as_str()] {
+    for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else { continue };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_lowercase().replace([' ', '-', '_'], "");
@@ -103,20 +138,24 @@ pub const STYLE_SMALL: u8 = 4;
 impl GlyphCache {
     pub fn new(font_px: f32, wanted: Option<&str>) -> Self {
         let mut db = fontdb::Database::new();
-        let dir = std::env::var("WINDIR")
-            .map(|w| format!("{w}\\Fonts"))
-            .unwrap_or_else(|_| "C:\\Windows\\Fonts".into());
+        let dirs = font_dirs();
         for file in FONT_FILES {
-            let _ = db.load_font_file(format!("{dir}\\{file}"));
+            if let Some(path) = dirs.iter().map(|d| d.join(file)).find(|p| p.is_file()) {
+                let _ = db.load_font_file(path);
+            }
         }
         if let Some(name) = wanted {
-            load_matching(&mut db, name, &dir);
+            load_matching(&mut db, name, &dirs);
         }
         let has = |db: &fontdb::Database, f: &str| db.faces().any(|face| face.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(f)));
+        // No known file had a terminal font: pay for the full scan rather than draw nothing.
+        if !DEFAULT_FAMILIES.iter().any(|f| has(&db, f)) {
+            db.load_system_fonts();
+        }
         let family = wanted
             .filter(|w| has(&db, w))
-            .or_else(|| ["Cascadia Mono", "Consolas"].into_iter().find(|f| has(&db, f)))
-            .unwrap_or("Consolas");
+            .or_else(|| DEFAULT_FAMILIES.iter().copied().find(|f| has(&db, f)))
+            .unwrap_or(DEFAULT_FAMILIES[DEFAULT_FAMILIES.len() - 1]);
         // Use the family spelling stored in the font file.
         let family = db
             .faces()
@@ -262,7 +301,7 @@ impl GlyphCache {
                 let px = if small { self.small_px } else { self.font_px };
                 let families = [
                     self.family.as_str(),
-                    "Segoe UI Symbol",
+                    SYMBOL_FAMILY,
                     "Cascadia Mono",
                     "Consolas",
                     "MS Gothic",
@@ -294,7 +333,7 @@ impl GlyphCache {
         // Symbols below the emoji planes (✳, ⏺) default to text style: prefer a monochrome font.
         if image.content == SwashContent::Color && (c as u32) < 0x1F000 {
             if let Some((_, mono)) = self
-                .image(c, style, "Segoe UI Symbol")
+                .image(c, style, SYMBOL_FAMILY)
                 .filter(|(_, i)| i.content != SwashContent::Color)
             {
                 image = mono;

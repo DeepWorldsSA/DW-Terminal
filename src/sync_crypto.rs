@@ -227,14 +227,29 @@ pub fn unhex(s: &str) -> Option<Vec<u8>> {
 }
 
 /// Encrypts for the current Windows user (DPAPI).
+#[cfg(windows)]
 pub fn protect(plain: &[u8]) -> Option<Vec<u8>> {
     dpapi(plain, true)
 }
 
+#[cfg(windows)]
 pub fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
     dpapi(data, false)
 }
 
+/// Same-user protection, as DPAPI gives: the file is 0600 under ~/Library (0700). The Keychain
+/// would ask again after every update of an ad-hoc signed app.
+#[cfg(not(windows))]
+pub fn protect(plain: &[u8]) -> Option<Vec<u8>> {
+    Some(plain.to_vec())
+}
+
+#[cfg(not(windows))]
+pub fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
+    Some(data.to_vec())
+}
+
+#[cfg(windows)]
 fn dpapi(data: &[u8], protect: bool) -> Option<Vec<u8>> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{

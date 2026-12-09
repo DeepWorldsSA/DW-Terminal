@@ -1,6 +1,5 @@
 // Updates from the GitHub releases. An installed copy downloads the setup and runs it silently;
 // a portable copy only reports the new version.
-use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -12,7 +11,6 @@ use crate::session::UserEvent;
 const REPO: &str = "DeepWorldsSA/DW-Terminal";
 const ASSET: &str = "DW-Terminal-Setup.exe";
 pub const RELEASES: &str = "https://github.com/DeepWorldsSA/DW-Terminal/releases/latest";
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone, Debug)]
 pub struct Found {
@@ -23,8 +21,15 @@ pub struct Found {
 }
 
 /// The exe the setup installs: %LOCALAPPDATA%\Programs\DW Terminal\dw-terminal.exe.
+#[cfg(windows)]
 pub fn installed_exe() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Programs").join("DW Terminal").join("dw-terminal.exe"))
+}
+
+/// No setup on macOS: every copy is portable and only reports a new version.
+#[cfg(not(windows))]
+pub fn installed_exe() -> Option<PathBuf> {
+    None
 }
 
 fn is_installed() -> bool {
@@ -63,28 +68,22 @@ fn check() -> Option<Found> {
     let bytes = std::fs::read(&setup).unwrap_or_default();
     // A real setup is a PE file of several MB; anything else is an error page.
     let valid = ok && bytes.len() > 1_000_000 && bytes.starts_with(b"MZ");
-    let installed = valid
-        && Command::new(&setup)
-            .arg("/S")
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .is_ok_and(|s| s.success());
+    let installed = valid && crate::process::hidden(Command::new(&setup).arg("/S")).status().is_ok_and(|s| s.success());
     let _ = std::fs::remove_file(&setup);
     installed.then_some(Found { version: tag, installed: true })
 }
 
 /// Tag of the latest release, read from the redirect of /releases/latest (no API rate limit).
 fn latest_tag() -> Option<String> {
-    let out = curl(&["-s", "--max-time", "20", "-o", "NUL", "-w", "%{redirect_url}", RELEASES]).output().ok()?;
+    let out = curl(&["-s", "--max-time", "20", "-o", crate::process::NULL_DEVICE, "-w", "%{redirect_url}", RELEASES]).output().ok()?;
     let url = String::from_utf8(out.stdout).ok()?;
     let tag = url.trim().rsplit_once("/tag/")?.1.to_string();
     tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-').then_some(tag)
 }
 
 fn curl(args: &[&str]) -> Command {
-    let exe = std::env::var_os("SystemRoot").map_or(PathBuf::from("curl.exe"), |r| PathBuf::from(r).join("System32").join("curl.exe"));
-    let mut c = Command::new(exe);
-    c.args(args).stdin(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
+    let mut c = crate::process::curl();
+    c.args(args).stdin(Stdio::null()).stderr(Stdio::null());
     c
 }
 

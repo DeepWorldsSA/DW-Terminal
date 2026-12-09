@@ -88,6 +88,8 @@ impl Form {
             .replace("__BG__", &theme.bg)
             .replace("__FG__", &theme.fg)
             .replace("__ACCENT__", &theme.accent)
+            .replace("__SHELL__", crate::actions::SHELL_NAME)
+            .replace("__SHELL_LOWER__", if cfg!(windows) { "PowerShell" } else { "the shell" })
             .replace("__DATA__", &js(&data));
         let ipc_proxy = proxy.clone();
         let built = WebViewBuilder::new_with_web_context(&mut context)
@@ -176,7 +178,7 @@ button.danger { color: #e8826f; }
 <div class="seg" id="target"><button type="button" data-v="new">New tab</button><button type="button" data-v="current">Current tab</button></div>
 <div id="programBox">
 <span class="label">Program of the new tab</span>
-<div class="seg" id="program"><button type="button" data-v="claude">Claude</button><button type="button" data-v="powershell">PowerShell</button></div>
+<div class="seg" id="program"><button type="button" data-v="claude">Claude</button><button type="button" data-v="powershell">__SHELL__</button></div>
 </div>
 <label for="command">Command</label><textarea id="command" spellcheck="false"></textarea>
 <div class="hint" id="cmdHint"></div>
@@ -211,7 +213,7 @@ function paint() {
   $("cwdBox").style.display = fresh ? "" : "none";
   $("cmdHint").textContent = !fresh ? "Typed into the current tab, then Enter."
     : program === "claude" ? "The first prompt of the new Claude session, e.g. /commit-and-report."
-    : "Run once by PowerShell; the shell stays open.";
+    : "Run once by __SHELL_LOWER__; the shell stays open.";
 }
 paint();
 $("name").focus();

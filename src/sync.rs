@@ -1711,6 +1711,11 @@ fn save_account(path: &Path, acc: &Account) {
     ));
     if let Some(data) = sc::protect(text.as_bytes()) {
         write_atomic(path, &data);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
     }
 }
 
