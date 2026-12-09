@@ -12,6 +12,9 @@ use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
 
 pub const MAGIC: &[u8; 4] = b"DWM1";
+/// Largest screen a frame may set: a bigger one would take the memory of the viewer.
+const MAX_COLS: usize = 1000;
+const MAX_ROWS: usize = 500;
 /// Scrollback lines a key frame carries, and the most a frame pushes before it becomes a key frame.
 const KEY_HISTORY: usize = 2000;
 
@@ -158,7 +161,7 @@ pub fn parse(frame: &[u8]) -> Option<(usize, usize, &[u8])> {
     }
     let cols = u16::from_le_bytes([rest[0], rest[1]]) as usize;
     let rows = u16::from_le_bytes([rest[2], rest[3]]) as usize;
-    (cols > 0 && rows > 0).then_some((cols, rows, &rest[4..]))
+    ((1..=MAX_COLS).contains(&cols) && (1..=MAX_ROWS).contains(&rows)).then_some((cols, rows, &rest[4..]))
 }
 
 fn blank(c: &Cell) -> bool {

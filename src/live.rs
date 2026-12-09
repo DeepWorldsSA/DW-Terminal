@@ -2,7 +2,7 @@
 //! PC, and types in it while this PC holds a control grant (24 h, from a code mailed to the account).
 //! This PC also serves the screens of the conversations it runs, and takes the keys of the viewers.
 //! Frames and keys are sealed with the account data key: the server relays them without reading them.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -80,6 +80,10 @@ impl Handle {
     /// Local setting, never shared: other PCs may type in the sessions of this PC.
     pub fn set_allow(&self, on: bool) {
         self.allow.store(on, Ordering::Relaxed);
+    }
+
+    pub fn allowed(&self) -> bool {
+        self.allow.load(Ordering::Relaxed)
     }
 }
 
@@ -300,6 +304,9 @@ fn view_loop(s: Arc<Shared>, id: String, rows: Arc<AtomicUsize>, tab: Arc<Atomic
         s.emit(LiveEvent::Ended { tab: tab.load(Ordering::Relaxed) });
     };
     let mut last = 0u64;
+    // Lowest key frame seq still accepted: the server cannot show an older screen again. Resync keeps it.
+    let mut key_floor = 0u64;
+    let mut host: Option<String> = None;
     let mut watched_rows: Option<usize> = None;
     let mut control: Option<Option<i64>> = None;
     while !stop.load(Ordering::Relaxed) {
@@ -312,7 +319,14 @@ fn view_loop(s: Arc<Shared>, id: String, rows: Arc<AtomicUsize>, tab: Arc<Atomic
             match post_json(&s.agent, &c, &format!("/v1/live/{id}/watch"), json!({ "rows": want.min(u16::MAX as usize) })) {
                 Ok(r) if r.status == 200 => {
                     watched_rows = Some(want);
-                    let until = r.json()["control_until"].as_i64();
+                    let reply = r.json();
+                    // Another PC runs it now: its clock gives other seqs.
+                    let now_host = reply["host"].as_str().map(str::to_string);
+                    if now_host != host {
+                        host = now_host;
+                        key_floor = 0;
+                    }
+                    let until = reply["control_until"].as_i64();
                     if control != Some(until) {
                         control = Some(until);
                         s.emit(LiveEvent::Control(until));
@@ -373,12 +387,15 @@ fn view_loop(s: Arc<Shared>, id: String, rows: Arc<AtomicUsize>, tab: Arc<Atomic
             let Some(data) = b.get(13..13 + len) else { break };
             b = &b[13 + len..];
             // A diff applies on the frame before it only: a gap waits for the next key frame.
-            if !key && seq <= last {
+            if (!key && seq <= last) || (key && seq < key_floor) {
                 continue;
             }
             match sc::open_frame(&c.dk, data, &c.user, &uuid, seq, key) {
                 Ok(frame) => {
                     last = seq;
+                    if key {
+                        key_floor = seq;
+                    }
                     s.emit(LiveEvent::Frame { tab: tab.load(Ordering::Relaxed), frame, key });
                 }
                 Err(e) => {
@@ -395,6 +412,10 @@ fn view_loop(s: Arc<Shared>, id: String, rows: Arc<AtomicUsize>, tab: Arc<Atomic
 fn host_loop(s: Arc<Shared>) {
     let mut version: Option<u64> = None;
     let mut last_in: HashMap<(String, String), u64> = HashMap::new();
+    // `from` comes from the server, outside the AAD: only (conversation, seq) stops a replay.
+    let mut seen: HashSet<(String, u64)> = HashSet::new();
+    // Keys sealed before this PC started may have been seen by a former run.
+    let started = now_us();
     let mut shown: Vec<(u64, Vec<(String, bool)>)> = Vec::new();
     loop {
         let Some(c) = s.creds() else {
@@ -462,13 +483,20 @@ fn host_loop(s: Arc<Shared>) {
             }
             let (Some(tab), Some(uuid), Some(data)) = (tab_of(id), sc::uuid_bytes(id), sc::unhex(data)) else { continue };
             let key = (from.to_string(), id.to_string());
-            if last_in.get(&key).is_some_and(|l| seq <= *l) || now_us().abs_diff(seq) > INPUT_SKEW_US {
+            let t = now_us();
+            seen.retain(|(_, s)| t.abs_diff(*s) <= INPUT_SKEW_US);
+            if seq < started
+                || t.abs_diff(seq) > INPUT_SKEW_US
+                || last_in.get(&key).is_some_and(|l| seq <= *l)
+                || seen.contains(&(id.to_string(), seq))
+            {
                 crate::log_line("live: stale or replayed input dropped");
                 continue;
             }
             match sc::open_input(&c.dk, &data, &c.user, &uuid, seq) {
                 Ok(bytes) => {
                     last_in.insert(key, seq);
+                    seen.insert((id.to_string(), seq));
                     let name = i["name"].as_str().unwrap_or("another PC").to_string();
                     s.emit(LiveEvent::Input { tab, bytes, from: name });
                 }

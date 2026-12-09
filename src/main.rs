@@ -1359,6 +1359,8 @@ impl State {
                 }
             }
             E::Watchers(list) => {
+                // A grant does not let a viewer type here while this PC refuses remote keys.
+                let allow = self.live.allowed();
                 for t in &mut self.tabs {
                     let viewers = list.iter().find(|(tab, _)| *tab == t.id).map(|(_, v)| v.clone()).unwrap_or_default();
                     if viewers == t.watchers {
@@ -1366,7 +1368,7 @@ impl State {
                     }
                     if t.sync == TabSync::Live {
                         let names: Vec<&str> = viewers.iter().map(|(n, _)| n.as_str()).collect();
-                        t.note = match (names.is_empty(), viewers.iter().any(|(_, c)| *c)) {
+                        t.note = match (names.is_empty(), allow && viewers.iter().any(|(_, c)| *c)) {
                             (true, _) => String::new(),
                             (false, true) => format!("{} can type", names.join(", ")),
                             (false, false) => format!("seen on {}", names.join(", ")),
@@ -4310,12 +4312,14 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(session) = st.tabs[index].session.as_ref() else {
             return;
         };
-        // A live screen answers nothing: its replies would reach the other PC as keys.
-        // The exit of the copy it replaced comes late, under the same tab id: it must not close the tab.
+        // A live screen answers nothing: its replies would reach the other PC as keys. Nor does it write
+        // the clipboard of this PC. The exit of the copy it replaced comes late, under the same tab id:
+        // it must not close the tab.
         if session.is_mirror()
             && matches!(
                 event,
                 TermEvent::PtyWrite(_)
+                    | TermEvent::ClipboardStore(..)
                     | TermEvent::ClipboardLoad(..)
                     | TermEvent::ColorRequest(..)
                     | TermEvent::TextAreaSizeRequest(_)
