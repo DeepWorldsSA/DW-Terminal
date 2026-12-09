@@ -65,6 +65,9 @@ pub struct Config {
     pub viewer: bool,
     /// Width of the viewer panel in logical px.
     pub viewer_width: f32,
+    /// Other PCs of the sync account may type in the sessions of this PC, with a mailed code.
+    /// Local: never shared, or another PC could turn it on.
+    pub remote_control: bool,
     /// WAV played when a task finishes. None = the default chime.
     pub done_sound: Option<PathBuf>,
     /// ClearType text (subpixel, RGB-stripe LCD only). Off by default: it fringes on OLED panels.
@@ -102,6 +105,8 @@ type_color = 100
 type_white = false
 viewer = true
 viewer_width = 560
+# remote_control: other PCs of the sync account may type here once they hold a mailed code.
+remote_control = false
 # done_sound: path of a WAV file. Empty = the default chime.
 done_sound =
 # Folders: favorites and recents are separated by |
@@ -136,6 +141,7 @@ pub fn load() -> Config {
         type_white: false,
         viewer: true,
         viewer_width: 560.0,
+        remote_control: false,
         done_sound: None,
         cleartype: false,
         base_dir: None,
@@ -176,6 +182,7 @@ pub fn load() -> Config {
             "erase_fade" => cfg.erase_fade = value != "false",
             "type_white" => cfg.type_white = value == "true",
             "viewer" => cfg.viewer = value != "false",
+            "remote_control" => cfg.remote_control = value == "true",
             "viewer_width" => cfg.viewer_width = value.parse().unwrap_or(cfg.viewer_width),
             "type_color" => cfg.type_color = value.parse::<f32>().map_or(cfg.type_color, |p| (p / 100.0).clamp(0.0, 1.0)),
             "done_sound" if !value.is_empty() => cfg.done_sound = Some(PathBuf::from(value)),

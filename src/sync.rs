@@ -37,6 +37,16 @@ pub struct Handle {
     tx: Sender<Cmd>,
     on: Arc<AtomicBool>,
     status: Arc<Mutex<Status>>,
+    creds: Arc<Mutex<Option<Creds>>>,
+}
+
+/// What the live view needs from the signed-in account.
+#[derive(Clone)]
+pub struct Creds {
+    pub url: String,
+    pub user: String,
+    pub token: Zeroizing<String>,
+    pub dk: Zeroizing<[u8; 32]>,
 }
 
 impl Handle {
@@ -52,6 +62,11 @@ impl Handle {
     /// Last status, also when its event came before the window existed.
     pub fn status(&self) -> Status {
         self.status.lock().map(|s| s.clone()).unwrap_or(Status::SignedOut)
+    }
+
+    /// The account the live view uses, shared with the sync thread: None while signed out.
+    pub fn creds(&self) -> Arc<Mutex<Option<Creds>>> {
+        self.creds.clone()
     }
 
     /// Uploads what is left and releases the leases. Waits at most `cap`.
@@ -137,16 +152,19 @@ pub fn spawn(proxy: EventLoopProxy<UserEvent>) -> Handle {
     let (tx, rx) = mpsc::channel();
     let on = Arc::new(AtomicBool::new(false));
     let status = Arc::new(Mutex::new(Status::SignedOut));
-    let (flag, shared) = (on.clone(), status.clone());
+    let creds = Arc::new(Mutex::new(None));
+    let (flag, shared, cell) = (on.clone(), status.clone(), creds.clone());
     let _ = std::thread::Builder::new()
         .name("sync".into())
         .spawn(move || {
             let sink = move |e| {
                 let _ = proxy.send_event(UserEvent::Sync(e));
             };
-            Worker::new(Box::new(sink), crate::config::data_dir(), rx, flag, shared).run()
+            let mut w = Worker::new(Box::new(sink), crate::config::data_dir(), rx, flag, shared);
+            w.creds = cell;
+            w.run()
         });
-    Handle { tx, on, status }
+    Handle { tx, on, status, creds }
 }
 
 pub fn dwsync_path(transcript: &Path) -> PathBuf {
@@ -280,6 +298,25 @@ impl Reply {
     }
 }
 
+
+/// HTTPS agent of the sync server. `recv`: longest wait for an answer, longer for a long poll.
+pub fn new_agent(recv: Duration) -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    let config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .tls_config(tls)
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_recv_response(Some(recv))
+        .timeout_per_read(Some(recv))
+        .timeout_per_write(Some(Duration::from_secs(30)))
+        .user_agent("dw-terminal")
+        .build();
+    ureq::Agent::new_with_config(config)
+}
 
 fn write_atomic(path: &Path, data: &[u8]) {
     let tmp = path.with_extension("tmp");
@@ -519,6 +556,7 @@ struct Worker {
     tabs_out: Option<String>,
     folders: Vec<(String, PathBuf)>,
     status: Status,
+    creds: Arc<Mutex<Option<Creds>>>,
     retry_at: Option<Instant>,
     backoff: Duration,
     refreshed: Option<Instant>,
@@ -551,6 +589,7 @@ impl Worker {
             tabs_out: None,
             folders: Vec::new(),
             status: Status::SignedOut,
+            creds: Arc::new(Mutex::new(None)),
             retry_at: None,
             backoff: BACKOFF_MIN,
             refreshed: None,
@@ -560,6 +599,7 @@ impl Worker {
 
     fn run(mut self) {
         self.account = self.file("sync.bin").and_then(|p| load_account(&p));
+        self.publish_creds();
         self.load_state();
         self.load_folders();
         if let Some((key, label)) = self.account.as_ref().map(|a| (a.key(), a.label())) {
@@ -627,25 +667,19 @@ impl Worker {
     }
 
     fn agent(&mut self) -> ureq::Agent {
-        self.agent
-            .get_or_insert_with(|| {
-                let tls = ureq::tls::TlsConfig::builder()
-                    .provider(ureq::tls::TlsProvider::NativeTls)
-                    .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                    .build();
-                let config = ureq::Agent::config_builder()
-                    .http_status_as_error(false)
-                    .max_redirects(0)
-                    .tls_config(tls)
-                    .timeout_connect(Some(Duration::from_secs(10)))
-                    .timeout_recv_response(Some(Duration::from_secs(30)))
-                    .timeout_per_read(Some(Duration::from_secs(30)))
-                    .timeout_per_write(Some(Duration::from_secs(30)))
-                    .user_agent("dw-terminal")
-                    .build();
-                ureq::Agent::new_with_config(config)
-            })
-            .clone()
+        self.agent.get_or_insert_with(|| new_agent(Duration::from_secs(30))).clone()
+    }
+
+    fn publish_creds(&self) {
+        let creds = self.account.as_ref().map(|a| Creds {
+            url: a.url.clone(),
+            user: a.user.clone(),
+            token: a.token.clone(),
+            dk: a.dk.clone(),
+        });
+        if let Ok(mut c) = self.creds.lock() {
+            *c = creds;
+        }
     }
 
     /// Bearer request to the account server. 401 = token revoked.
@@ -705,6 +739,7 @@ impl Worker {
 
     fn signed_out(&mut self) {
         self.account = None;
+        self.publish_creds();
         self.on.store(false, Ordering::Relaxed);
         if let Some(p) = self.file("sync.bin") {
             let _ = fs::remove_file(p);
@@ -1521,6 +1556,7 @@ impl Worker {
         }
         self.set_status(Status::Online(acc.label()));
         self.account = Some(acc);
+        self.publish_creds();
         self.on.store(true, Ordering::Relaxed);
         self.retry_at = None;
         self.refreshed = None;

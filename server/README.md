@@ -19,6 +19,9 @@ dw-sync invite <user>       # prints a single-use code, valid 7 days
 dw-sync devices <user>      # lists device ids, names, created, last seen
 dw-sync revoke <device_id>  # the device gets 401 on its next request
 dw-sync deluser <user>      # deletes the user, devices, conversations and chunks
+dw-sync email <user> [<address>|-]  # shows, sets or clears the address of the control codes
+dw-sync grant <device_id>   # lets the device type in the other PCs' sessions for 24 h, no code
+dw-sync ungrant <device_id> # ends that grant
 ```
 
 - `--db` vaut `dw-sync.db` dans le dossier courant par défaut. Toutes les commandes l'acceptent.
@@ -29,6 +32,35 @@ dw-sync deluser <user>      # deletes the user, devices, conversations and chunk
 
 Créer un compte : `dw-sync invite alice`, puis transmettre le code à l'utilisateur. Le client
 l'utilise une seule fois. `invite` sur un compte déjà enregistré est refusé.
+
+## Vue en direct et contrôle à distance
+
+Un PC voit en direct une conversation qu'un autre PC du même compte exécute. Le PC hôte envoie des
+images d'écran chiffrées avec la clé de données ; le serveur les garde en mémoire et les relaie, sans
+pouvoir les lire. Rien de cela n'est écrit dans la base.
+
+Pour taper dans la session de l'autre PC, un appareil doit tenir une autorisation de 24 h. Il la
+demande depuis DW Terminal ; le serveur envoie un code à usage unique (valable 15 minutes, 5 essais)
+à l'adresse du compte, et l'appareil qui tape ce code reçoit l'autorisation. Seul l'administrateur
+fixe l'adresse (`dw-sync email`) : un appareil volé ne peut pas la changer pour s'approuver lui-même.
+Un changement de mot de passe, `revoke` et `deluser` terminent les autorisations.
+
+Le PC hôte garde le dernier mot : il n'accepte des frappes que si son réglage local « Other PCs may
+type here » est activé (désactivé par défaut).
+
+### Envoi des codes (SMTP)
+
+`serve` lit la configuration dans l'environnement, jamais dans un fichier du dépôt :
+
+```sh
+export DW_SYNC_SMTP='smtps://user:password@smtp.example.com:465'
+# ou : smtp://user:password@smtp.example.com:587?tls=required
+export DW_SYNC_MAIL_FROM='DW Terminal <noreply@example.com>'
+dw-sync serve --trust-proxy
+```
+
+Sans `DW_SYNC_SMTP`, le serveur tourne sans envoi : la vue en direct marche, et `dw-sync grant`
+donne l'autorisation à la main.
 
 ## Caddy
 
@@ -104,11 +136,13 @@ Visible en clair dans la base et les logs :
 
 - noms d'utilisateur, noms des appareils, ids des appareils ;
 - UUID des conversations, génération, taille en clair de chaque chunk, taille chiffrée ;
+- adresse mail des codes, appareils autorisés à taper et fin de leur autorisation ;
+- en mémoire seulement : qui regarde quelle conversation, taille des images d'écran et des frappes ;
 - dates de création, de dernière activité, état du lease (quel appareil tient quelle conversation) ;
 - IP des clients (logs du reverse proxy ; le serveur n'en garde qu'en mémoire pour le rate limit).
 
 Chiffré (illisible pour l'administrateur) : le contenu des conversations, le blob des onglets (titres,
-chemins, cwd), la clé de données. Le serveur stocke SHA-256 de l'`auth_key`, des tokens et des codes
+chemins, cwd), la clé de données, les images d'écran et les frappes de la vue en direct. Le serveur stocke SHA-256 de l'`auth_key`, des tokens et des codes
 d'invitation. Il ne stocke jamais le mot de passe.
 
 Chaque requête produit une ligne de log : méthode, chemin sans query, statut, durée. Jamais de token

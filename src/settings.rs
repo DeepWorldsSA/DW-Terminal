@@ -29,6 +29,7 @@ pub enum Hit {
     ConversationGap,
     TabPad,
     Viewer,
+    RemoteControl,
     SoundFile,
     SoundReset,
     Folder,
@@ -78,6 +79,7 @@ pub struct Layout {
     conversation_gap: Rect,
     tab_pad: Rect,
     viewer: Rect,
+    remote_control: Rect,
     auto_update: Rect,
     footer_y: f32,
     /// Scroll offset in px and its maximum: the card is never taller than the window.
@@ -143,7 +145,7 @@ impl Layout {
         let (mut minus, mut value, mut plus, mut folder, mut sync) = (zero, zero, zero, zero, zero);
         let mut actions = Vec::with_capacity(action_count);
         let mut new_action = zero;
-        let mut toggles = [zero; 17];
+        let mut toggles = [zero; 18];
         for (i, &c) in col_of.iter().enumerate() {
             let x = pad + c as f32 * (col_w + col_gap);
             let mut y = ys[c];
@@ -185,7 +187,6 @@ impl Layout {
                     };
                     let count = match i {
                         5 => 6,
-                        8 => 3,
                         _ => 4,
                     };
                     for t in &mut toggles[first..first + count] {
@@ -195,7 +196,7 @@ impl Layout {
             }
             ys[c] = y - gap + section;
         }
-        let [animate, smooth, color_fade, cleartype, conversation_gap, tab_pad, sound, sound_all, sound_focus, sound_file, type_glow, erase_fade, type_white, type_color, usage, viewer, auto_update] = toggles;
+        let [animate, smooth, color_fade, cleartype, conversation_gap, tab_pad, sound, sound_all, sound_focus, sound_file, type_glow, erase_fade, type_white, type_color, usage, viewer, remote_control, auto_update] = toggles;
         let sound_reset = [sound_file[0] + sound_file[2] - control_h, sound_file[1], control_h, control_h];
         let footer_y = ys.iter().copied().fold(top, f32::max);
         let full_h = footer_y + cell_h + pad;
@@ -241,6 +242,7 @@ impl Layout {
             conversation_gap: shift(conversation_gap),
             tab_pad: shift(tab_pad),
             viewer: shift(viewer),
+            remote_control: shift(remote_control),
             auto_update: shift(auto_update),
             footer_y: footer_y + oy,
             scroll,
@@ -256,7 +258,8 @@ impl Layout {
         v.extend([
             self.minus, self.value, self.plus, self.folder, self.sync, self.new_action, self.animate, self.smooth, self.color_fade,
             self.cleartype, self.sound, self.sound_all, self.sound_focus, self.sound_file, self.usage, self.type_glow, self.erase_fade,
-            self.type_white, self.type_color, self.conversation_gap, self.tab_pad, self.viewer, self.auto_update,
+            self.type_white, self.type_color, self.conversation_gap, self.tab_pad, self.viewer, self.remote_control,
+            self.auto_update,
         ]);
         v
     }
@@ -328,6 +331,9 @@ impl Layout {
         if inside(self.viewer, x, y) {
             return Hit::Viewer;
         }
+        if inside(self.remote_control, x, y) {
+            return Hit::RemoteControl;
+        }
         if inside(self.auto_update, x, y) {
             return Hit::AutoUpdate;
         }
@@ -388,6 +394,7 @@ pub struct View {
     pub erase_fade: bool,
     pub type_white: bool,
     pub viewer: bool,
+    pub remote_control: bool,
     /// Strength of the typing effects, 0 to 1.
     pub type_color: f32,
     /// Conversation gap and tab pad, in logical px.
@@ -726,6 +733,17 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, themes: &[Theme], 
         "Open artifacts in the built-in viewer",
         v.viewer,
         hot(Hit::Viewer),
+        v.accent,
+        fg,
+    );
+    toggle_row(
+        out,
+        glyphs,
+        l,
+        l.remote_control,
+        "Other PCs may type here, with a mailed code",
+        v.remote_control,
+        hot(Hit::RemoteControl),
         v.accent,
         fg,
     );

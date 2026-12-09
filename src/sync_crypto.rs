@@ -84,6 +84,23 @@ pub fn settings_aad(user: &str, version: u64) -> Vec<u8> {
     a
 }
 
+/// Screen frame of a live view, sealed by the PC that runs the conversation.
+pub fn frame_aad(user: &str, conv: &[u8; 16], seq: u64, key: bool) -> Vec<u8> {
+    let mut a = user_aad(0x05, user);
+    a.extend_from_slice(conv);
+    a.extend_from_slice(&seq.to_le_bytes());
+    a.push(u8::from(key));
+    a
+}
+
+/// Keys typed on a viewer for the PC that runs the conversation.
+pub fn input_aad(user: &str, conv: &[u8; 16], seq: u64) -> Vec<u8> {
+    let mut a = user_aad(0x06, user);
+    a.extend_from_slice(conv);
+    a.extend_from_slice(&seq.to_le_bytes());
+    a
+}
+
 fn dk_aad(user: &str) -> Vec<u8> {
     let mut a = MAGIC.to_vec();
     a.push(0x03);
@@ -169,6 +186,27 @@ pub fn seal_settings(dk: &[u8; 32], text: &str, user: &str, version: u64) -> Vec
 pub fn open_settings(dk: &[u8; 32], body: &[u8], user: &str, version: u64) -> Result<String, String> {
     let plain = open(dk, body, &settings_aad(user, version), 64 << 10)?;
     String::from_utf8(plain).map_err(|_| "settings blob is not UTF-8".to_string())
+}
+
+/// Largest plain text of a live frame: a key frame with its scrollback.
+pub const FRAME_MAX: usize = 8 << 20;
+/// Largest plain text of a live input: a paste.
+pub const INPUT_MAX: usize = 48 << 10;
+
+pub fn seal_frame(dk: &[u8; 32], plain: &[u8], user: &str, conv: &[u8; 16], seq: u64, key: bool) -> Vec<u8> {
+    seal(dk, plain, &frame_aad(user, conv, seq, key))
+}
+
+pub fn open_frame(dk: &[u8; 32], body: &[u8], user: &str, conv: &[u8; 16], seq: u64, key: bool) -> Result<Vec<u8>, String> {
+    open(dk, body, &frame_aad(user, conv, seq, key), FRAME_MAX)
+}
+
+pub fn seal_input(dk: &[u8; 32], plain: &[u8], user: &str, conv: &[u8; 16], seq: u64) -> Vec<u8> {
+    seal(dk, plain, &input_aad(user, conv, seq))
+}
+
+pub fn open_input(dk: &[u8; 32], body: &[u8], user: &str, conv: &[u8; 16], seq: u64) -> Result<Vec<u8>, String> {
+    open(dk, body, &input_aad(user, conv, seq), INPUT_MAX)
 }
 
 /// "8-4-4-4-12" UUID text to its 16 bytes.
@@ -257,6 +295,21 @@ mod tests {
         assert!(open_chunk(&DK, &body, "alice", &CONV, 1, 5, n).is_err());
         assert!(open_chunk(&DK, &body, "alice", &CONV, 1, 0, n + 1).is_err());
         assert!(open_chunk(&[1; 32], &body, "alice", &CONV, 1, 0, n).is_err());
+    }
+
+    #[test]
+    fn live_blobs_bind_seq_and_direction() {
+        let dk = [3u8; 32];
+        let conv = [9u8; 16];
+        let f = seal_frame(&dk, b"screen", "alice", &conv, 7, true);
+        assert_eq!(open_frame(&dk, &f, "alice", &conv, 7, true).unwrap(), b"screen");
+        assert!(open_frame(&dk, &f, "alice", &conv, 8, true).is_err());
+        assert!(open_frame(&dk, &f, "alice", &conv, 7, false).is_err());
+        assert!(open_input(&dk, &f, "alice", &conv, 7).is_err());
+        let i = seal_input(&dk, b"y", "alice", &conv, 7);
+        assert_eq!(open_input(&dk, &i, "alice", &conv, 7).unwrap(), b"y");
+        assert!(open_input(&dk, &i, "alice", &[8u8; 16], 7).is_err());
+        assert!(open_frame(&dk, &i, "alice", &conv, 7, false).is_err());
     }
 
     #[test]

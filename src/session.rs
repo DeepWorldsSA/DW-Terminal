@@ -8,6 +8,7 @@ use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::tty::{self, Shell};
+use alacritty_terminal::vte::ansi::Processor;
 use winit::event_loop::EventLoopProxy;
 
 pub enum UserEvent {
@@ -28,6 +29,8 @@ pub enum UserEvent {
     ActionEnter(u64),
     /// A form page finished loading: it can be shown.
     FormLoaded,
+    /// Live view of the conversations of other PCs, and of the ones this PC runs.
+    Live(crate::live::LiveEvent),
 }
 
 /// Tags every terminal event with the id of the session that produced it.
@@ -45,7 +48,7 @@ impl EventListener for Proxy {
 
 pub struct Session {
     pub term: Arc<FairMutex<Term<Proxy>>>,
-    sender: EventLoopSender,
+    backend: Backend,
     pub cols: usize,
     pub rows: usize,
     /// Child process id, used to pause a session.
@@ -61,7 +64,56 @@ pub fn window_size(cols: usize, rows: usize, cell_w: f32, cell_h: f32) -> Window
     }
 }
 
+enum Backend {
+    Pty(EventLoopSender),
+    /// Screen of a conversation that runs on another PC. `input` sends the keys typed here to it.
+    Mirror {
+        parser: Box<Processor>,
+        proxy: Proxy,
+        input: Box<dyn Fn(Vec<u8>)>,
+    },
+}
+
 impl Session {
+    /// A terminal with no process: `feed` draws the frames of the PC that runs the conversation.
+    pub fn mirror(proxy: Proxy, cols: usize, rows: usize, input: Box<dyn Fn(Vec<u8>)>) -> Self {
+        let config = Config {
+            scrolling_history: 20_000,
+            ..Config::default()
+        };
+        let term = Arc::new(FairMutex::new(Term::new(config, &TermSize::new(cols, rows), proxy.clone())));
+        Self {
+            term,
+            backend: Backend::Mirror {
+                parser: Box::new(Processor::new()),
+                proxy,
+                input,
+            },
+            cols,
+            rows,
+            pid: None,
+        }
+    }
+
+    pub fn is_mirror(&self) -> bool {
+        matches!(self.backend, Backend::Mirror { .. })
+    }
+
+    /// Draws one live frame. The frame sets the size: the host's columns, the rows asked for.
+    pub fn feed(&mut self, frame: &[u8]) {
+        let Backend::Mirror { parser, proxy, .. } = &mut self.backend else { return };
+        let Some((cols, rows, ansi)) = crate::mirror::parse(frame) else { return };
+        let mut term = self.term.lock();
+        if (cols, rows) != (self.cols, self.rows) {
+            self.cols = cols;
+            self.rows = rows;
+            term.resize(TermSize::new(cols, rows));
+        }
+        parser.advance(&mut *term, ansi);
+        drop(term);
+        proxy.send_event(Event::Wakeup);
+    }
+
     pub fn spawn(
         proxy: Proxy,
         program: String,
@@ -98,7 +150,7 @@ impl Session {
         event_loop.spawn();
         Ok(Self {
             term,
-            sender,
+            backend: Backend::Pty(sender),
             cols,
             rows,
             pid,
@@ -106,16 +158,22 @@ impl Session {
     }
 
     pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
-        let _ = self.sender.send(Msg::Input(bytes.into()));
+        match &self.backend {
+            Backend::Pty(sender) => {
+                let _ = sender.send(Msg::Input(bytes.into()));
+            }
+            Backend::Mirror { input, .. } => input(bytes.into().into_owned()),
+        }
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize, cell_w: f32, cell_h: f32) {
+        let Backend::Pty(sender) = &self.backend else { return };
         if cols == self.cols && rows == self.rows {
             return;
         }
         self.cols = cols;
         self.rows = rows;
-        let _ = self.sender.send(Msg::Resize(window_size(cols, rows, cell_w, cell_h)));
+        let _ = sender.send(Msg::Resize(window_size(cols, rows, cell_w, cell_h)));
         self.term.lock().resize(TermSize::new(cols, rows));
     }
 }
@@ -123,6 +181,8 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         // Stops the I/O thread; dropping the PTY then closes ConPTY and ends the child.
-        let _ = self.sender.send(Msg::Shutdown);
+        if let Backend::Pty(sender) = &self.backend {
+            let _ = sender.send(Msg::Shutdown);
+        }
     }
 }

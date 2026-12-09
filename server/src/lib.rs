@@ -3,6 +3,8 @@
 pub mod api;
 pub mod auth;
 pub mod db;
+pub mod live;
+pub mod mail;
 pub mod util;
 
 use axum::Router;
@@ -23,16 +25,25 @@ pub struct Inner {
     pub limiter: auth::RateLimiter,
     pub quota_bytes: i64,
     pub trust_proxy: bool,
+    pub live: live::Hub,
+    /// None: no SMTP configured, the control codes cannot be sent.
+    pub mailer: Option<Arc<dyn mail::Mailer>>,
 }
 
 pub type AppState = Arc<Inner>;
 
 pub fn new_state(conn: Connection, quota_bytes: i64, trust_proxy: bool) -> AppState {
+    new_state_with_mailer(conn, quota_bytes, trust_proxy, None)
+}
+
+pub fn new_state_with_mailer(conn: Connection, quota_bytes: i64, trust_proxy: bool, mailer: Option<Arc<dyn mail::Mailer>>) -> AppState {
     Arc::new(Inner {
         db: Mutex::new(conn),
         limiter: auth::RateLimiter::default(),
         quota_bytes,
         trust_proxy,
+        live: live::Hub::default(),
+        mailer,
     })
 }
 
@@ -93,6 +104,7 @@ async fn log_request(req: Request, next: Next) -> Response {
 
 pub fn router(state: AppState) -> Router {
     api::routes()
+        .merge(live::routes())
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(axum::middleware::from_fn(log_request))
         .with_state(state)

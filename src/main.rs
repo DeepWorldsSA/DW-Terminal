@@ -12,7 +12,9 @@ mod font;
 mod hook;
 mod input;
 mod launcher;
+mod live;
 mod menu;
+mod mirror;
 mod persist;
 mod process;
 mod queued;
@@ -98,6 +100,8 @@ const CODE_INDENT: f32 = 2.0;
 const ACCENT_FADE: Duration = Duration::from_millis(450);
 // A session counts as working while it produced output during this window.
 const ACTIVITY_WINDOW: Duration = Duration::from_millis(1200);
+/// A live view that stopped is not asked again before this.
+const LIVE_RETRY: Duration = Duration::from_secs(30);
 /// Quiet time after the owner session prints before the viewer looks for new artifacts.
 const ARTIFACT_SETTLE: Duration = Duration::from_millis(400);
 /// Air between the items of a menu or the agent list, in cell heights.
@@ -304,6 +308,10 @@ struct Tab {
     note: String,
     /// Key the session hook of this tab answers with (DWTERM_TAB). Lives as long as the tab.
     hook_key: String,
+    /// Other PCs that watch this tab live, and whether each may type. This PC runs the tab.
+    watchers: Vec<(String, bool)>,
+    /// The live view of this tab stopped: no new watch before this time.
+    live_retry: Option<Instant>,
 }
 
 /// Sync state of a Claude tab.
@@ -353,6 +361,8 @@ impl Tab {
             note: String::new(),
             hook_key: uuid::Uuid::new_v4().to_string(),
             once: Vec::new(),
+            watchers: Vec::new(),
+            live_retry: None,
         }
     }
 
@@ -656,6 +666,7 @@ struct App {
     update_started: bool,
     sync: sync::Handle,
     sync_backlog: Vec<sync::SyncEvent>,
+    live: live::Handle,
 }
 
 struct State {
@@ -698,6 +709,18 @@ struct State {
     /// A sync check failed: the title strip shows "sync offline".
     sync_alert: bool,
     sync_hover: bool,
+    live: live::Handle,
+    /// End of the control grant of this PC, in Unix seconds: it may type in the sessions of the others.
+    control_until: Option<i64>,
+    /// The code from the mail, as typed. Some while a code is awaited.
+    control_code: Option<String>,
+    /// Message of the control chip, until that time.
+    control_note: Option<(String, Instant)>,
+    control_hover: bool,
+    /// Conversation watched now: id, tab, rows.
+    watching: Option<(String, u64, usize)>,
+    /// Tabs last sent to the live thread: id, tab, title, terminal address.
+    hosted: Vec<(String, u64, String, usize)>,
     sync_form: Option<sync_form::Form>,
     /// Actions of this PC, and the open editor with the index it edits (None: a new action).
     actions: Vec<actions::Action>,
@@ -1117,8 +1140,10 @@ impl State {
 
     /// Sync chip text; true when a click takes the conversation over.
     fn sync_label(&self) -> Option<(String, bool)> {
-        if let TabSync::Held(holder) = &self.tabs[self.active].sync {
-            return Some((format!("Open on {holder} · take over here"), true));
+        let t = &self.tabs[self.active];
+        if let TabSync::Held(holder) = &t.sync {
+            let live = if t.session.as_ref().is_some_and(Session::is_mirror) { "Live from" } else { "Open on" };
+            return Some((format!("{live} {holder} · take over here"), true));
         }
         let offline = matches!(self.sync_status, sync::Status::Offline(_)) || (self.sync_alert && self.sync.enabled());
         offline.then(|| ("sync offline".to_string(), false))
@@ -1132,6 +1157,221 @@ impl State {
 
     fn on_sync_chip(&self, x: f32, y: f32) -> bool {
         self.sync_rect().is_some_and(|r| ui::inside(r, x, y))
+    }
+
+    /// Time left on the control grant, as "23 h" or "12 min". None without a grant.
+    fn control_left(&self) -> Option<String> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let left = self.control_until? - now;
+        (left > 0).then(|| if left >= 3600 { format!("{} h", left / 3600) } else { format!("{} min", (left / 60).max(1)) })
+    }
+
+    /// Chip of a live tab: what this PC may do in the conversation another PC runs.
+    fn control_label(&self) -> Option<String> {
+        let t = &self.tabs[self.active];
+        if !matches!(t.sync, TabSync::Held(_)) || !t.session.as_ref().is_some_and(Session::is_mirror) {
+            return None;
+        }
+        if let Some((note, until)) = &self.control_note
+            && *until > Instant::now()
+        {
+            return Some(note.clone());
+        }
+        if let Some(code) = &self.control_code {
+            let mut shown: String = code.chars().chain(std::iter::repeat('_')).take(8).collect();
+            shown.insert(4, '-');
+            return Some(format!("Code from the mail: {shown} · Enter"));
+        }
+        Some(match self.control_left() {
+            Some(left) => format!("You type here · {left} left · release"),
+            None => "Read only · ask for control by mail".to_string(),
+        })
+    }
+
+    fn control_rect(&self) -> Option<ui::Rect> {
+        let label = self.control_label()?;
+        let right = self.sync_rect()?[0] - (8.0 * self.scale()).round();
+        Some(quick::update_rect(right, self.chrome().height(), self.scale(), &self.glyphs, &label))
+    }
+
+    fn on_control_chip(&self, x: f32, y: f32) -> bool {
+        self.control_rect().is_some_and(|r| ui::inside(r, x, y))
+    }
+
+    fn control_click(&mut self) {
+        // A click first closes the message, then the code entry; only then does it act.
+        let noted = self.control_note.take().is_some_and(|(_, until)| until > Instant::now());
+        if !noted && self.control_code.take().is_none() {
+            if self.control_left().is_some() {
+                self.live.send(live::Cmd::Release);
+            } else {
+                self.live.send(live::Cmd::RequestControl);
+                self.control_note = Some(("Sending the code…".to_string(), Instant::now() + Duration::from_secs(20)));
+            }
+        }
+        self.mark_dirty();
+    }
+
+    /// A key on a live tab without control: the mail code, or nothing.
+    fn control_key(&mut self, event: &winit::event::KeyEvent) {
+        let Some(code) = self.control_code.as_mut() else { return };
+        match &event.logical_key {
+            Key::Named(NamedKey::Enter) if code.len() == 8 => {
+                let code = code.clone();
+                self.live.send(live::Cmd::Confirm(code));
+                self.control_note = Some(("Checking the code…".to_string(), Instant::now() + Duration::from_secs(20)));
+            }
+            Key::Named(NamedKey::Backspace) => {
+                code.pop();
+            }
+            Key::Named(NamedKey::Escape) => self.control_code = None,
+            _ => {
+                for c in event.text.as_deref().unwrap_or("").chars().filter(char::is_ascii_alphanumeric) {
+                    if code.len() < 8 {
+                        code.push(c.to_ascii_uppercase());
+                    }
+                }
+            }
+        }
+        self.mark_dirty();
+    }
+
+    /// Keeps the live thread in step with the tabs: the ones this PC runs, the one it watches.
+    fn update_live(&mut self) {
+        let hosted: Vec<(String, u64, String, usize)> = self
+            .tabs
+            .iter()
+            .filter(|t| t.sync == TabSync::Live)
+            .filter_map(|t| {
+                let s = t.session.as_ref().filter(|s| !s.is_mirror())?;
+                // The viewer reads Claude's state from the first character of the title.
+                let status = match t.title_busy {
+                    Some(true) => "⠂ ",
+                    Some(false) => "✳ ",
+                    None => "",
+                };
+                Some((t.claude_id.clone()?, t.id, format!("{status}{}", t.title), Arc::as_ptr(&s.term) as usize))
+            })
+            .collect();
+        if hosted != self.hosted {
+            let list = hosted
+                .iter()
+                .filter_map(|(id, tab, title, _)| {
+                    let t = self.tabs.iter().find(|t| t.id == *tab)?;
+                    Some(live::Hosted {
+                        id: id.clone(),
+                        tab: *tab,
+                        term: t.session.as_ref()?.term.clone(),
+                        title: title.clone(),
+                    })
+                })
+                .collect();
+            self.live.send(live::Cmd::Hosts(list));
+            self.hosted = hosted;
+        }
+        let a = self.active;
+        let Some(t) = self.tabs.get(a) else { return };
+        let want = match (&t.sync, &t.claude_id) {
+            (TabSync::Held(_), Some(id)) if self.sync.enabled() && t.live_retry.is_none_or(|r| r <= Instant::now()) => Some((id.clone(), t.id, self.rows)),
+            _ => None,
+        };
+        if want != self.watching {
+            if let Some((old, ..)) = &self.watching
+                && want.as_ref().is_none_or(|w| &w.0 != old)
+            {
+                self.live.send(live::Cmd::Unwatch(old.clone()));
+            }
+            if let Some((id, tab, rows)) = &want {
+                self.live.send(live::Cmd::Watch { tab: *tab, id: id.clone(), rows: *rows });
+            }
+            self.watching = want;
+        }
+        // Signed out: the live screen gives way to the local conversation. A Ready verdict restarts it
+        // already, and a download in progress must end first.
+        if self.tabs[a].session.as_ref().is_some_and(Session::is_mirror) && self.tabs[a].sync == TabSync::Off {
+            self.restart_session(a);
+        }
+    }
+
+    fn on_live(&mut self, e: live::LiveEvent) {
+        use live::LiveEvent as E;
+        let note = |text: String, secs: u64| Some((text, Instant::now() + Duration::from_secs(secs)));
+        match e {
+            E::Frame { tab, frame, key } => {
+                let Some(i) = self.tabs.iter().position(|t| t.id == tab && matches!(t.sync, TabSync::Held(_))) else { return };
+                let Some(id) = self.tabs[i].claude_id.clone() else { return };
+                let t = &mut self.tabs[i];
+                if !t.session.as_ref().is_some_and(Session::is_mirror) {
+                    // A new screen starts from a key frame: the other frames only change the last one.
+                    if !key {
+                        return self.live.send(live::Cmd::Resync(id));
+                    }
+                    // The read-only copy of the conversation gives way to the live screen.
+                    t.thaw();
+                    t.pause_at = None;
+                    let live = self.live.clone();
+                    let input = Box::new(move |bytes| live.send(live::Cmd::Input { id: id.clone(), bytes }));
+                    let proxy = Proxy { proxy: self.proxy.clone(), id: tab };
+                    t.session = Some(Session::mirror(proxy, self.cols, self.rows, input));
+                    if i == self.active {
+                        self.snap_cursor = true;
+                    }
+                }
+                if let Some(s) = self.tabs[i].session.as_mut() {
+                    s.feed(&frame);
+                }
+            }
+            E::Ended { tab } => {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                    t.live_retry = Some(Instant::now() + LIVE_RETRY);
+                }
+            }
+            E::Control(until) => {
+                self.control_until = until;
+                if until.is_some() {
+                    self.control_code = None;
+                }
+            }
+            E::CodeSent(Ok(to)) => {
+                self.control_code = Some(String::new());
+                self.control_note = note(format!("Code sent to {to}: type it here"), 6);
+            }
+            E::CodeSent(Err(e)) => self.control_note = note(e, 8),
+            E::Confirmed(Ok(until)) => {
+                self.control_until = Some(until);
+                self.control_code = None;
+                self.control_note = note("You can type here for 24 h".to_string(), 4);
+            }
+            E::Confirmed(Err(e)) => {
+                self.control_code = Some(String::new());
+                self.control_note = note(e, 6);
+            }
+            E::Input { tab, bytes, from } => {
+                let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab && t.sync == TabSync::Live) else { return };
+                if let Some(s) = t.session.as_ref().filter(|s| !s.is_mirror()) {
+                    s.write(bytes);
+                    t.note = format!("typed from {from}");
+                }
+            }
+            E::Watchers(list) => {
+                for t in &mut self.tabs {
+                    let viewers = list.iter().find(|(tab, _)| *tab == t.id).map(|(_, v)| v.clone()).unwrap_or_default();
+                    if viewers == t.watchers {
+                        continue;
+                    }
+                    if t.sync == TabSync::Live {
+                        let names: Vec<&str> = viewers.iter().map(|(n, _)| n.as_str()).collect();
+                        t.note = match (names.is_empty(), viewers.iter().any(|(_, c)| *c)) {
+                            (true, _) => String::new(),
+                            (false, true) => format!("{} can type", names.join(", ")),
+                            (false, false) => format!("seen on {}", names.join(", ")),
+                        };
+                    }
+                    t.watchers = viewers;
+                }
+            }
+        }
+        self.mark_dirty();
     }
 
     /// "Take over here": this PC becomes the one that runs the conversation.
@@ -1341,10 +1581,15 @@ impl State {
             .enumerate()
             .filter_map(|(r, t)| t.map(|t| (r, t)))
             .min_by(|a, b| dist(a.1).total_cmp(&dist(b.1)))
-            .map_or((y / ch).max(0.0) as usize, |(r, _)| r)
-            .min(self.rows - 1);
+            .map_or((y / ch).max(0.0) as usize, |(r, _)| r);
+        // A live screen keeps the size of the other PC: clamp to the terminal, not to the window.
+        let (rows, cols) = match self.tabs.get(self.active).and_then(|t| t.session.as_ref()) {
+            Some(s) => (s.rows.min(self.rows), s.cols.min(self.cols)),
+            None => (self.rows, self.cols),
+        };
+        let row = row.min(rows.max(1) - 1);
         let col = self.col_at(pos.x as f32, row) as usize;
-        (col.min(self.cols - 1), row)
+        (col.min(cols.max(1) - 1), row)
     }
 
     /// Grid column (with its fraction) under x on a screen row.
@@ -1670,6 +1915,8 @@ impl State {
                 }
                 match v {
                     V::Ready { restart } => {
+                        // A live screen has no process: the conversation starts here now.
+                        let restart = restart || t.session.as_ref().is_some_and(Session::is_mirror);
                         t.set_sync(TabSync::Live);
                         if let Some(r) = t.claude_id.as_ref().and_then(|id| self.remote.get_mut(id)) {
                             r.holder = None;
@@ -1693,7 +1940,8 @@ impl State {
                     }
                     V::Held { holder, restart } => {
                         let mut i = i;
-                        if restart {
+                        // A live screen has no process to restart: the download waits for the next start.
+                        if restart && !self.tabs[i].session.as_ref().is_some_and(Session::is_mirror) {
                             let new = self.next_id;
                             if !self.restart_session(i) {
                                 return false;
@@ -3626,6 +3874,10 @@ impl App {
             let icon = if takeover { '→' } else { '!' };
             quick::draw_chip(&mut st.frame_instances, &mut st.glyphs, r, icon, &label, accent, st.sync_hover, scale);
         }
+        if let (Some(r), Some(label)) = (st.control_rect(), st.control_label()) {
+            let icon = if st.control_left().is_some() { '×' } else { '→' };
+            quick::draw_chip(&mut st.frame_instances, &mut st.glyphs, r, icon, &label, accent, st.control_hover, scale);
+        }
         if st.settings_open {
             let l = st.settings_layout(self.themes.len());
             let view = settings::View {
@@ -3644,6 +3896,7 @@ impl App {
                 erase_fade: self.config.erase_fade,
                 type_white: self.config.type_white,
                 viewer: self.config.viewer,
+                remote_control: self.config.remote_control,
                 type_color: st.type_color,
                 conversation_gap: st.conversation_gap,
                 tab_pad: st.tab_pad,
@@ -3847,6 +4100,13 @@ impl ApplicationHandler<UserEvent> for App {
             pending_activate: None,
             sync_alert: false,
             sync_hover: false,
+            live: self.live.clone(),
+            control_until: None,
+            control_code: None,
+            control_note: None,
+            control_hover: false,
+            watching: None,
+            hosted: Vec::new(),
             sync_form: None,
             actions: actions::load(),
             action_run: None,
@@ -3964,6 +4224,10 @@ impl ApplicationHandler<UserEvent> for App {
                 st.viewer.on_event(e);
                 return st.window.request_redraw();
             }
+            UserEvent::Live(e) => {
+                st.on_live(e);
+                return;
+            }
             UserEvent::Sync(sync::SyncEvent::Settings(changes)) => {
                 self.apply_settings(changes);
                 return;
@@ -4036,6 +4300,21 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(session) = st.tabs[index].session.as_ref() else {
             return;
         };
+        // A live screen answers nothing: its replies would reach the other PC as keys.
+        // The exit of the copy it replaced comes late, under the same tab id: it must not close the tab.
+        if session.is_mirror()
+            && matches!(
+                event,
+                TermEvent::PtyWrite(_)
+                    | TermEvent::ClipboardLoad(..)
+                    | TermEvent::ColorRequest(..)
+                    | TermEvent::TextAreaSizeRequest(_)
+                    | TermEvent::Exit
+                    | TermEvent::ChildExit(_)
+            )
+        {
+            return;
+        }
         match event {
             TermEvent::Wakeup => {
                 let tab = &mut st.tabs[index];
@@ -4366,6 +4645,9 @@ impl ApplicationHandler<UserEvent> for App {
                     st.session().term.lock().scroll_display(Scroll::Delta(delta));
                     return st.mark_dirty();
                 }
+                if st.session().is_mirror() && st.control_left().is_none() {
+                    return st.control_key(&event);
+                }
                 if let Some(bytes) = input::encode_key(&event, m, st.mode()) {
                     // After Ctrl+A, typing replaces the prompt and an erase key clears it; other keys keep it.
                     if st.prompt_all.is_some() {
@@ -4532,6 +4814,15 @@ impl ApplicationHandler<UserEvent> for App {
                         return st.set_cursor_icon(CursorIcon::Default);
                     }
                     _ => {}
+                }
+                let on_control = st.on_control_chip(position.x as f32, position.y as f32);
+                if on_control != st.control_hover {
+                    st.control_hover = on_control;
+                    st.window.request_redraw();
+                }
+                if on_control && st.mouse_down.is_none() && !st.selecting {
+                    st.set_cursor_icon(CursorIcon::Pointer);
+                    return;
                 }
                 let on_sync = st.on_sync_chip(position.x as f32, position.y as f32);
                 if on_sync != st.sync_hover {
@@ -4731,6 +5022,10 @@ impl ApplicationHandler<UserEvent> for App {
                     annotate::open_url(update::RELEASES);
                     return;
                 }
+                // Control chip: ask for the mail code, cancel it, or release the control.
+                if !st.settings_open && pressed && button == MouseButton::Left && st.on_control_chip(st.mouse_px.x as f32, st.mouse_px.y as f32) {
+                    return st.control_click();
+                }
                 // Sync chip: take the conversation over from the other PC.
                 if !st.settings_open && pressed && button == MouseButton::Left && st.on_sync_chip(st.mouse_px.x as f32, st.mouse_px.y as f32) {
                     if st.sync_label().is_some_and(|(_, takeover)| takeover) {
@@ -4863,6 +5158,12 @@ impl ApplicationHandler<UserEvent> for App {
                             st.slider_drag = Some(hit);
                             let v = st.settings_layout(self.themes.len()).slider_at(hit, st.mouse_px.x as f32);
                             st.set_slider(hit, v);
+                            st.window.request_redraw();
+                        }
+                        settings::Hit::RemoteControl => {
+                            self.config.remote_control = !self.config.remote_control;
+                            config::save("remote_control", if self.config.remote_control { "true" } else { "false" });
+                            st.live.set_allow(self.config.remote_control);
                             st.window.request_redraw();
                         }
                         settings::Hit::Viewer => {
@@ -5034,6 +5335,8 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(st) = self.state.as_mut() else {
             return;
         };
+        // Also while hidden: a PC left alone is the one others watch.
+        st.update_live();
         let was_hidden = st.hidden_handled;
         st.hidden_handled = st.is_hidden();
         if st.hidden_handled {
@@ -5148,6 +5451,7 @@ fn main() {
     let sync_handle = sync::spawn(event_proxy.clone());
     let hook = sync_handle.clone();
     config::on_shared_save(Box::new(move |k, v| hook.send(sync::Cmd::Setting(k.to_string(), v.to_string()))));
+    let live_handle = live::spawn(event_proxy.clone(), sync_handle.creds(), config.remote_control);
     let mut app = App {
         start,
         config,
@@ -5160,6 +5464,7 @@ fn main() {
         update_started: false,
         sync: sync_handle,
         sync_backlog: Vec::new(),
+        live: live_handle,
     };
     let _ = event_loop.run_app(&mut app);
     if let Some(st) = app.state.as_ref() {

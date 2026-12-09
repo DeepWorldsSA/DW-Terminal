@@ -8,7 +8,11 @@ const USAGE: &str = "usage:
   dw-sync invite <user> [--db path]
   dw-sync devices <user> [--db path]
   dw-sync revoke <device_id> [--db path]
-  dw-sync deluser <user> [--db path]";
+  dw-sync deluser <user> [--db path]
+  dw-sync email <user> [<address>] [--db path]   shows, sets, or with '-' clears the control code address
+  dw-sync grant <device_id> [--db path]          lets a device control the others for 24 h, no code
+  dw-sync ungrant <device_id> [--db path]
+serve reads DW_SYNC_SMTP (smtps://user:pass@host:465) and DW_SYNC_MAIL_FROM to mail the control codes.";
 
 struct Args {
     cmd: String,
@@ -100,7 +104,9 @@ fn run(a: Args) -> Result<(), String> {
             if !a.positional.is_empty() {
                 return Err("serve takes no positional argument".into());
             }
-            let state = dw_sync::new_state(conn, a.quota_mb * 1024 * 1024, a.trust_proxy);
+            let mailer = dw_sync::mail::Smtp::from_env()?.map(|m| std::sync::Arc::new(m) as std::sync::Arc<dyn dw_sync::mail::Mailer>);
+            let mail = if mailer.is_some() { "on" } else { "off" };
+            let state = dw_sync::new_state_with_mailer(conn, a.quota_mb * 1024 * 1024, a.trust_proxy, mailer);
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
@@ -110,7 +116,7 @@ fn run(a: Args) -> Result<(), String> {
                     .await
                     .map_err(|e| format!("bind {}: {e}", a.listen))?;
                 println!(
-                    "dw-sync listening on {} (db {}, quota {} MiB, trust-proxy {})",
+                    "dw-sync listening on {} (db {}, quota {} MiB, trust-proxy {}, mail {mail})",
                     a.listen,
                     a.db.display(),
                     a.quota_mb,
@@ -156,6 +162,34 @@ fn run(a: Args) -> Result<(), String> {
                 return Err("no such user".into());
             }
             println!("user deleted with all devices, conversations and chunks");
+            Ok(())
+        }
+        "email" => match a.positional.as_slice() {
+            [user] => {
+                match db::get_email(&conn, user).map_err(|e| e.to_string())? {
+                    Some(e) => println!("{e}"),
+                    None => println!("no address: this user cannot get control codes"),
+                }
+                Ok(())
+            }
+            [user, address] => {
+                let address = (address != "-").then_some(address.as_str());
+                db::set_email(&conn, user, address)?;
+                println!("{}", address.map_or("address cleared".to_string(), |e| format!("control codes go to {e}")));
+                Ok(())
+            }
+            _ => Err("email expects <user> [<address>]".into()),
+        },
+        "grant" => {
+            let until = db::grant_device(&conn, &one("device_id")?)?;
+            println!("control granted until {}", fmt_time(until));
+            Ok(())
+        }
+        "ungrant" => {
+            if !db::ungrant_device(&conn, &one("device_id")?).map_err(|e| e.to_string())? {
+                return Err("this device has no control grant".into());
+            }
+            println!("control grant ended");
             Ok(())
         }
         other => Err(format!("unknown command {other}")),

@@ -37,6 +37,10 @@ impl Drop for Srv {
 }
 
 fn start(quota_bytes: i64) -> Srv {
+    start_with(quota_bytes, None)
+}
+
+fn start_with(quota_bytes: i64, mailer: Option<std::sync::Arc<dyn dw_sync::mail::Mailer>>) -> Srv {
     static N: AtomicU32 = AtomicU32::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -47,7 +51,7 @@ fn start(quota_bytes: i64) -> Srv {
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     ));
-    let state = dw_sync::new_state(dw_sync::db::open(&db).unwrap(), quota_bytes, false);
+    let state = dw_sync::new_state_with_mailer(dw_sync::db::open(&db).unwrap(), quota_bytes, false, mailer);
     let shared = state.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -512,4 +516,240 @@ fn server_id_is_stable_per_db() {
 
     let s2 = start(QUOTA);
     assert_ne!(s2.call("GET", "/v1/info", None).json()["server_id"], id1);
+}
+
+// ---------- live view and control ----------
+
+#[derive(Default)]
+struct Outbox(std::sync::Mutex<Vec<(String, String, String)>>);
+
+impl dw_sync::mail::Mailer for Outbox {
+    fn send(&self, to: &str, subject: &str, body: &str) -> Result<(), String> {
+        self.0.lock().unwrap().push((to.into(), subject.into(), body.into()));
+        Ok(())
+    }
+}
+
+impl Outbox {
+    /// The "XXXX-XXXX" code of the last mail.
+    fn code(&self) -> String {
+        let mails = self.0.lock().unwrap();
+        let body = &mails.last().unwrap().2;
+        let at = body.find("Code: ").unwrap() + 6;
+        body[at..at + 9].to_string()
+    }
+}
+
+fn device_id(s: &Srv, user: &str, name: &str) -> String {
+    let conn = dw_sync::db::open(&s.db).unwrap();
+    dw_sync::db::list_devices(&conn, user).unwrap().into_iter().find(|d| d.name == name).unwrap().id
+}
+
+/// Frames body of GET /v1/live/{id}/frames: (seq, key, data).
+fn live_frames(mut b: &[u8]) -> Vec<(u64, bool, Vec<u8>)> {
+    let mut out = Vec::new();
+    while !b.is_empty() {
+        let seq = u64::from_le_bytes(b[0..8].try_into().unwrap());
+        let key = b[8] != 0;
+        let len = u32::from_le_bytes(b[9..13].try_into().unwrap()) as usize;
+        out.push((seq, key, b[13..13 + len].to_vec()));
+        b = &b[13 + len..];
+    }
+    out
+}
+
+fn push_frame(s: &Srv, token: &str, seq: u64, key: bool, data: &[u8]) -> u16 {
+    let path = format!("/v1/live/{CONV}/frame?seq={seq}&key={}", u8::from(key));
+    s.send("POST", &path, Some(token), data.to_vec(), "application/octet-stream").status
+}
+
+fn pull(s: &Srv, token: &str, after: u64, wait: u64) -> Resp {
+    s.call("GET", &format!("/v1/live/{CONV}/frames?after={after}&wait={wait}"), Some(token))
+}
+
+#[test]
+fn live_frames_follow_the_key_frame() {
+    let s = start(QUOTA);
+    let host = s.register("alice", "pc1");
+    let viewer = s.login("alice", "pc2");
+    // Nobody runs the conversation: nothing to watch.
+    assert_eq!(s.post(&format!("/v1/live/{CONV}/watch"), Some(&viewer), json!({})).status, 404);
+    assert_eq!(s.open(&host, true, false).status, 200);
+    assert_eq!(s.post(&format!("/v1/live/{CONV}/watch"), Some(&host), json!({})).status, 409);
+    // No viewer yet: the host stops sending.
+    assert_eq!(push_frame(&s, &host, 1, true, b"k1"), 410);
+
+    let r = s.post(&format!("/v1/live/{CONV}/watch"), Some(&viewer), json!({}));
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["holder"], "pc1");
+    assert_eq!(r.json()["control_until"], Value::Null);
+
+    let h = s.call("GET", "/v1/live/host", Some(&host)).json();
+    let w = &h["watched"][0];
+    assert_eq!(w["id"], CONV);
+    assert_eq!(w["key"], true);
+    assert_eq!(w["viewers"][0]["name"], "pc2");
+    // Another device of the account does not host it.
+    let other = s.login("alice", "pc3");
+    assert_eq!(s.call("GET", "/v1/live/host", Some(&other)).json()["watched"], json!([]));
+    assert_eq!(push_frame(&s, &other, 5, true, b"x"), 403);
+
+    assert_eq!(push_frame(&s, &host, 10, false, b"d"), 409);
+    assert_eq!(push_frame(&s, &host, 10, true, b"key"), 204);
+    assert_eq!(push_frame(&s, &host, 10, false, b"d"), 409);
+    assert_eq!(push_frame(&s, &host, 11, false, b"d11"), 204);
+    let v = s.call("GET", "/v1/live/host", Some(&host)).json();
+    assert_eq!(v["watched"][0]["key"], false);
+
+    let r = pull(&s, &viewer, 0, 0);
+    assert_eq!(r.headers.get("x-control-until").unwrap(), "0");
+    assert_eq!(live_frames(&r.body), vec![(10, true, b"key".to_vec()), (11, false, b"d11".to_vec())]);
+    assert_eq!(live_frames(&pull(&s, &viewer, 10, 0).body), vec![(11, false, b"d11".to_vec())]);
+    assert!(pull(&s, &viewer, 11, 0).body.is_empty());
+    // A seq the server no longer holds: start again at the key frame.
+    assert_eq!(live_frames(&pull(&s, &viewer, 7, 0).body).len(), 2);
+    assert_eq!(push_frame(&s, &host, 12, true, b"key2"), 204);
+    assert_eq!(live_frames(&pull(&s, &viewer, 11, 0).body), vec![(12, true, b"key2".to_vec())]);
+    // Another height: the held frames go, the host sends a key frame of that height.
+    assert_eq!(s.post(&format!("/v1/live/{CONV}/watch"), Some(&viewer), json!({"rows": 30})).status, 200);
+    let w = s.call("GET", "/v1/live/host", Some(&host)).json();
+    assert_eq!((w["watched"][0]["key"].clone(), w["watched"][0]["rows"].clone()), (json!(true), json!(30)));
+    assert!(pull(&s, &viewer, 12, 0).body.is_empty());
+    // A device that did not watch gets 410 and must watch first.
+    assert_eq!(pull(&s, &other, 0, 0).status, 410);
+}
+
+#[test]
+fn live_long_polls_wake_up() {
+    let s = start(QUOTA);
+    let host = s.register("alice", "pc1");
+    let viewer = s.login("alice", "pc2");
+    assert_eq!(s.open(&host, true, false).status, 200);
+    let v0 = s.call("GET", "/v1/live/host", Some(&host)).json()["v"].as_u64().unwrap();
+    assert_eq!(s.post(&format!("/v1/live/{CONV}/watch"), Some(&viewer), json!({})).status, 200);
+    // The watch moved the version: the host poll answers at once.
+    let t = std::time::Instant::now();
+    let h = s.call("GET", &format!("/v1/live/host?v={v0}&wait=10"), Some(&host)).json();
+    assert!(t.elapsed() < std::time::Duration::from_secs(3));
+    let v1 = h["v"].as_u64().unwrap();
+    assert_ne!(v1, v0);
+
+    std::thread::scope(|sc| {
+        let waiter = sc.spawn(|| {
+            let t = std::time::Instant::now();
+            let r = pull(&s, &viewer, 0, 10);
+            (t.elapsed(), live_frames(&r.body))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(push_frame(&s, &host, 1, true, b"k"), 204);
+        let (took, got) = waiter.join().unwrap();
+        assert!(took < std::time::Duration::from_secs(3));
+        assert_eq!(got, vec![(1, true, b"k".to_vec())]);
+    });
+
+    // Nothing new: the poll returns empty after its wait.
+    let t = std::time::Instant::now();
+    let h = s.call("GET", &format!("/v1/live/host?v={v1}&wait=1"), Some(&host)).json();
+    assert!(t.elapsed() >= std::time::Duration::from_millis(900));
+    assert_eq!(h["inputs"], json!([]));
+}
+
+#[test]
+fn control_code_by_mail_gates_input() {
+    let outbox = std::sync::Arc::new(Outbox::default());
+    let s = start_with(QUOTA, Some(outbox.clone()));
+    let host = s.register("alice", "pc1");
+    let viewer = s.login("alice", "pc2");
+    assert_eq!(s.open(&host, true, false).status, 200);
+    assert_eq!(s.post(&format!("/v1/live/{CONV}/watch"), Some(&viewer), json!({})).status, 200);
+    let input = |seq: u64, data: &[u8]| {
+        s.send("POST", &format!("/v1/live/{CONV}/input?seq={seq}"), Some(&viewer), data.to_vec(), "application/octet-stream")
+    };
+    let r = input(1, b"ls\r");
+    assert_eq!(r.status, 403);
+    assert_eq!(r.json()["control"], false);
+
+    // No address: no code.
+    let r = s.post("/v1/control/request", Some(&viewer), json!({}));
+    assert_eq!(r.status, 503);
+    assert_eq!(r.json()["error"], "no_email");
+    // Only the admin sets the address.
+    let conn = dw_sync::db::open(&s.db).unwrap();
+    assert!(dw_sync::db::set_email(&conn, "alice", Some("not an address")).is_err());
+    dw_sync::db::set_email(&conn, "alice", Some("alice@example.com")).unwrap();
+
+    let r = s.post("/v1/control/request", Some(&viewer), json!({}));
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["to"], "a…@example.com");
+    {
+        let mails = outbox.0.lock().unwrap();
+        assert_eq!(mails.len(), 1);
+        assert_eq!(mails[0].0, "alice@example.com");
+        assert!(mails[0].1.contains("pc2"));
+    }
+    let code = outbox.code();
+    // One mail a minute per device.
+    assert_eq!(s.post("/v1/control/request", Some(&viewer), json!({})).status, 429);
+
+    // The code works for the device that asked, once.
+    assert_eq!(s.post("/v1/control/confirm", Some(&host), json!({"code": code})).status, 403);
+    assert_eq!(s.post("/v1/control/confirm", Some(&viewer), json!({"code": "AAAA-AAAA"})).status, 403);
+    let r = s.post("/v1/control/confirm", Some(&viewer), json!({"code": code.to_lowercase()}));
+    assert_eq!(r.status, 200);
+    let until = r.json()["until"].as_i64().unwrap();
+    assert!(until > dw_sync::util::now() + 23 * 3600);
+    assert_eq!(s.post("/v1/control/confirm", Some(&viewer), json!({"code": code})).status, 403);
+    assert_eq!(s.call("GET", "/v1/control", Some(&viewer)).json()["until"], until);
+
+    assert_eq!(input(1, b"ls\r").status, 204);
+    assert_eq!(input(2, b"y").status, 204);
+    let h = s.call("GET", "/v1/live/host", Some(&host)).json();
+    assert_eq!(h["watched"][0]["viewers"][0]["control"], true);
+    let inputs = h["inputs"].as_array().unwrap();
+    assert_eq!(inputs.len(), 2);
+    assert_eq!(inputs[0]["data"], "6c730d");
+    assert_eq!(inputs[0]["seq"], 1);
+    assert_eq!(inputs[0]["name"], "pc2");
+    assert_eq!(inputs[0]["from"], device_id(&s, "alice", "pc2"));
+    // Handed out once.
+    let v = h["v"].as_u64().unwrap();
+    assert_eq!(s.call("GET", &format!("/v1/live/host?v={v}"), Some(&host)).json()["inputs"], json!([]));
+
+    // Release, then the admin grant, then a revoke: each one ends or starts control.
+    assert_eq!(s.call("POST", "/v1/control/release", Some(&viewer)).status, 204);
+    assert_eq!(input(3, b"x").status, 403);
+    dw_sync::db::grant_device(&conn, &device_id(&s, "alice", "pc2")).unwrap();
+    assert_eq!(input(4, b"x").status, 204);
+    assert!(dw_sync::db::revoke_device(&conn, &device_id(&s, "alice", "pc2")).unwrap());
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM grants", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 0);
+}
+
+#[test]
+fn control_code_tries_are_limited() {
+    let outbox = std::sync::Arc::new(Outbox::default());
+    let s = start_with(QUOTA, Some(outbox.clone()));
+    s.register("alice", "pc1");
+    let viewer = s.login("alice", "pc2");
+    let conn = dw_sync::db::open(&s.db).unwrap();
+    dw_sync::db::set_email(&conn, "alice", Some("alice@example.com")).unwrap();
+    assert_eq!(s.post("/v1/control/request", Some(&viewer), json!({})).status, 200);
+    let code = outbox.code();
+    for _ in 0..5 {
+        assert_eq!(s.post("/v1/control/confirm", Some(&viewer), json!({"code": "AAAA-AAAA"})).status, 403);
+    }
+    // Blocked by the rate limit, then by the spent code.
+    assert_eq!(s.post("/v1/control/confirm", Some(&viewer), json!({"code": code})).status, 429);
+    s.state.limiter.clear(&format!("control:{}", device_id(&s, "alice", "pc2")));
+    assert_eq!(s.post("/v1/control/confirm", Some(&viewer), json!({"code": code})).status, 403);
+}
+
+#[test]
+fn control_without_mail_server() {
+    let s = start(QUOTA);
+    let viewer = s.register("alice", "pc1");
+    let r = s.post("/v1/control/request", Some(&viewer), json!({}));
+    assert_eq!(r.status, 503);
+    assert_eq!(r.json()["error"], "no_mail");
+    assert_eq!(s.call("GET", "/v1/control", Some(&viewer)).json(), json!({"until": null, "mail": false}));
 }

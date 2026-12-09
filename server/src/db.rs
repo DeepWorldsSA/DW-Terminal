@@ -19,6 +19,10 @@ CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS chunks(
     user TEXT NOT NULL, conv TEXT NOT NULL, gen INT NOT NULL, off INT NOT NULL, plain_len INT NOT NULL,
     data BLOB NOT NULL, PRIMARY KEY(user, conv, gen, off));
+CREATE TABLE IF NOT EXISTS grants(device TEXT PRIMARY KEY, user TEXT NOT NULL, until INT NOT NULL);
+CREATE TABLE IF NOT EXISTS approvals(
+    device TEXT PRIMARY KEY, user TEXT NOT NULL, code_hash BLOB NOT NULL, expires INT NOT NULL,
+    tries INT NOT NULL, sent INT NOT NULL);
 ";
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
@@ -48,7 +52,58 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
              ALTER TABLE users ADD COLUMN settings_blob BLOB;",
         )?;
     }
+    let has = conn.prepare("SELECT 1 FROM pragma_table_info('users') WHERE name = 'email'")?.exists([])?;
+    if !has {
+        conn.execute_batch("ALTER TABLE users ADD COLUMN email TEXT;")?;
+    }
     Ok(())
+}
+
+/// Address that receives the control codes. Only the admin sets it: a device that could change it
+/// would approve itself.
+pub fn set_email(conn: &Connection, user: &str, email: Option<&str>) -> Result<(), String> {
+    let user = normalize_username(user).ok_or("invalid username")?;
+    if let Some(e) = email
+        && !crate::mail::valid_address(e)
+    {
+        return Err(format!("invalid address '{e}'"));
+    }
+    let n = conn
+        .execute("UPDATE users SET email = ?1 WHERE name = ?2", params![email.map(str::trim), user])
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err(format!("no user '{user}'"));
+    }
+    Ok(())
+}
+
+pub fn get_email(conn: &Connection, user: &str) -> rusqlite::Result<Option<String>> {
+    let user = normalize_username(user).unwrap_or_default();
+    Ok(conn
+        .query_row("SELECT email FROM users WHERE name = ?1", [user], |r| r.get::<_, Option<String>>(0))
+        .optional()?
+        .flatten())
+}
+
+/// Grants control to a device without a mailed code. Returns the end of the grant.
+pub fn grant_device(conn: &Connection, device: &str) -> Result<i64, String> {
+    let user: Option<String> = conn
+        .query_row("SELECT user FROM devices WHERE id = ?1", [device], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let user = user.ok_or("no such device")?;
+    let until = now() + crate::live::GRANT_SECS;
+    conn.execute(
+        "INSERT OR REPLACE INTO grants(device, user, until) VALUES(?1, ?2, ?3)",
+        params![device, user, until],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(until)
+}
+
+/// Ends the control grant of a device. Returns false when it had none.
+pub fn ungrant_device(conn: &Connection, device: &str) -> rusqlite::Result<bool> {
+    Ok(conn.execute("DELETE FROM grants WHERE device = ?1", [device])? > 0)
 }
 
 pub fn server_id(conn: &Connection) -> rusqlite::Result<Vec<u8>> {
@@ -98,6 +153,8 @@ pub fn list_devices(conn: &Connection, user: &str) -> rusqlite::Result<Vec<Devic
 }
 
 pub fn revoke_device(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+    conn.execute("DELETE FROM grants WHERE device = ?1", [id])?;
+    conn.execute("DELETE FROM approvals WHERE device = ?1", [id])?;
     Ok(conn.execute("DELETE FROM devices WHERE id = ?1", [id])? > 0)
 }
 
@@ -107,6 +164,8 @@ pub fn delete_user(conn: &mut Connection, user: &str) -> rusqlite::Result<bool> 
     tx.execute("DELETE FROM chunks WHERE user = ?1", [&user])?;
     tx.execute("DELETE FROM convs WHERE user = ?1", [&user])?;
     tx.execute("DELETE FROM devices WHERE user = ?1", [&user])?;
+    tx.execute("DELETE FROM grants WHERE user = ?1", [&user])?;
+    tx.execute("DELETE FROM approvals WHERE user = ?1", [&user])?;
     let n = tx.execute("DELETE FROM users WHERE name = ?1", [&user])?;
     tx.commit()?;
     Ok(n > 0)

@@ -56,6 +56,15 @@ works, which one waits for you, and what is left to test.
 - `Ctrl+Shift+A` shows or hides the panel. Sign in to claude.ai once in the panel: the sign-in stays.
 - Turn it off in **Settings → Open artifacts in the built-in viewer** to use the browser.
 
+### Live view and remote control
+- With the sync on, a session that runs on another PC shows **live**: open its tab, and the screen
+  follows the other PC. The server relays sealed screens; it cannot read them.
+- **Read only** by default. Click **Ask for control by mail** on the chip: a code goes to the address
+  of the account (the server admin sets it with `dw-sync email`). Type the code in the tab, press
+  Enter: this PC may type in the sessions of the others for 24 hours. Click the chip to give it back.
+- The PC that runs the session shows who watches it in the sidebar. It takes keys from the other PCs
+  only when **Settings → Other PCs may type here** is on: off by default, and set on each PC.
+
 ### Comfort
 - `Ctrl+C`, `Ctrl+V`, `Ctrl+X`. Paste images and files.
 - Drop files on the window to type their paths.
@@ -109,7 +118,7 @@ version is available. Turn it off in **Settings → Automatic updates**.
 ## Settings and data
 
 Settings and saved sessions are plain text files in `%APPDATA%\DWTerminal`:
-`config.txt` and `sessions.txt`. Nothing leaves your computer.
+`config.txt` and `sessions.txt`. Nothing leaves your computer, unless you sign in to a sync server.
 
 ## Build from source
 

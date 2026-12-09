@@ -208,6 +208,8 @@ async fn login(
 async fn logout(State(st): State<AppState>, caller: Caller) -> Result<StatusCode, ApiError> {
     with_db(&st, move |c| {
         c.execute("DELETE FROM devices WHERE id = ?1", [&caller.device])?;
+        c.execute("DELETE FROM grants WHERE device = ?1", [&caller.device])?;
+        c.execute("DELETE FROM approvals WHERE device = ?1", [&caller.device])?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -246,6 +248,9 @@ async fn password(
             "DELETE FROM devices WHERE user = ?1 AND id <> ?2",
             params![caller.user, caller.device],
         )?;
+        // A new password may follow a leak: every control grant ends, the caller's too.
+        tx.execute("DELETE FROM grants WHERE user = ?1", [&caller.user])?;
+        tx.execute("DELETE FROM approvals WHERE user = ?1", [&caller.user])?;
         tx.commit()?;
         Ok(true)
     })
