@@ -3,7 +3,7 @@ name = "dw-terminal"
 description = "A simple, very fast terminal with a zen design, made for Claude Code"
 license = "MIT"
 repository = "https://github.com/DeepWorldsSA/DW-Terminal"
-version = "0.4.5"
+version = "0.5.0"
 edition = "2024"
 
 [dependencies]
