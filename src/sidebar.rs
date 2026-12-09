@@ -91,6 +91,17 @@ pub struct TabView<'a> {
     pub editing: Option<(&'a str, bool)>,
     /// Sync state after the title, dimmed ("sync 40 %", "on PC-X").
     pub note: Option<&'a str>,
+    pub place: Place,
+}
+
+/// Where the conversation of a tab runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Here,
+    /// Another PC runs it: this tab shows a read-only copy.
+    Elsewhere,
+    /// Another PC runs it: this tab shows its screen live.
+    Live,
 }
 
 pub enum Row<'a> {
@@ -107,7 +118,7 @@ pub struct Layout {
     /// Left edge of the rows: the margin plus the window-side pad.
     left: f32,
     inner: f32,
-    /// Left space inside a session row, before its stripe-side icon.
+    /// Right space inside a session row, after its icon slot.
     tab_pad: f32,
     button: Rect,
     settings: Rect,
@@ -218,7 +229,7 @@ impl Layout {
         }
     }
 
-    /// Sets the left space inside the session rows, in logical px.
+    /// Sets the right space inside the session rows, in logical px.
     pub fn with_tab_pad(mut self, logical: f32) -> Self {
         self.tab_pad = (logical * self.s).round();
         self
@@ -244,7 +255,7 @@ impl Layout {
     /// Right slot of a row: close button on hover, status icon otherwise.
     fn icon_rect(&self, r: Rect) -> Rect {
         [
-            r[0] + r[2] - self.inner * 0.6 - self.icon,
+            r[0] + r[2] - self.inner * 0.6 - self.tab_pad - self.icon,
             r[1] + (r[3] - self.icon) * 0.5,
             self.icon,
             self.icon,
@@ -374,6 +385,34 @@ fn pause_icon(out: &mut Vec<Instance>, c: Rect, s: f32, color: [f32; 4]) {
     let y0 = c[1] + ((c[3] - bar_h) * 0.5).round();
     for x in [x0, x0 + bar_w + gap] {
         out.push(rounded([x, y0, bar_w, bar_h], bar_w * 0.5, color));
+    }
+}
+
+/// Where another PC runs the conversation: a screen for a read-only copy, a red dot for the live view.
+fn place_icon(out: &mut Vec<Instance>, c: Rect, place: Place, s: f32, color: [f32; 4]) {
+    let (cx, cy) = (c[0] + c[2] * 0.5, c[1] + c[3] * 0.5);
+    match place {
+        Place::Here => {}
+        Place::Elsewhere => {
+            let t = s.max(1.0).round();
+            let w = (c[2] * 0.7).round();
+            let h = (w * 0.62).round();
+            let (x, y) = ((cx - w * 0.5).round(), (cy - h * 0.5 - 1.5 * s).round());
+            for r in [[x, y, w, t], [x, y + h - t, w, t], [x, y, t, h], [x + w - t, y, t, h]] {
+                out.push(rect(r, color));
+            }
+            let stand = (2.0 * s).round();
+            let foot = (w * 0.45).round();
+            out.push(rect([(cx - t * 0.5).round(), y + h, t, stand], color));
+            out.push(rect([(cx - foot * 0.5).round(), y + h + stand, foot, t], color));
+        }
+        Place::Live => {
+            let live = [0.93, 0.33, 0.33, 1.0];
+            let d = (3.0 * s).round();
+            let ring = d + (3.0 * s).round();
+            out.push(rounded([cx - ring, cy - ring, 2.0 * ring, 2.0 * ring], ring, alpha(live, 0.25)));
+            out.push(rounded([cx - d, cy - d, 2.0 * d, 2.0 * d], d, live));
+        }
     }
 }
 
@@ -536,7 +575,7 @@ pub fn draw(
                 alpha(tab.color, stripe_a),
             ));
             let dot = (3.5 * s).round();
-            let dot_cx = r[0] + l.tab_pad + stripe_w + dot;
+            let dot_cx = r[0] + l.inner + stripe_w + dot;
             let dot_color = match tab.status {
                 Status::Working | Status::Finished => tab.color,
                 Status::Bell => [0.91, 0.75, 0.49, 1.0],
@@ -546,7 +585,7 @@ pub fn draw(
             lead_x = dot_cx + dot;
         } else {
             let size = (ch * 0.8).round();
-            let cx = r[0] + l.tab_pad + size * 0.5;
+            let cx = r[0] + l.inner + size * 0.5;
             mark_icon(out, glyphs, tab.mark, cx, line + ch * 0.5, size, s, panel, quiet.max(0.75));
             lead_x = cx + size * 0.5;
         }
@@ -612,6 +651,8 @@ pub fn draw(
                 out.push(rounded(side, (5.0 * s).round(), alpha(fg, 0.10)));
             }
             glyph_centered(out, glyphs, side, '×', if close_hot { fg } else { alpha(fg, 0.5) }, 0);
+        } else if tab.place != Place::Here {
+            place_icon(out, side, tab.place, s, alpha(fg, 0.6 * quiet));
         } else if tab.status == Status::Working {
             spinner(out, side, (1.4 * s).max(1.0), tab.color, d.time);
         } else if tab.paused {

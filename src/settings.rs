@@ -618,7 +618,7 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, themes: &[Theme], 
     let label = format!("Conversation gap  {} px", v.conversation_gap.round());
     slider_row(out, glyphs, l, l.conversation_gap, &label, gap, hot(Hit::ConversationGap), v.accent, fg);
     let pad = v.tab_pad / crate::config::MAX_GAP;
-    let label = format!("Session row inset  {} px", v.tab_pad.round());
+    let label = format!("Session row right inset  {} px", v.tab_pad.round());
     slider_row(out, glyphs, l, l.tab_pad, &label, pad, hot(Hit::TabPad), v.accent, fg);
 
     toggle_row(

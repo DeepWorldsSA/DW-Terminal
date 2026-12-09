@@ -39,7 +39,7 @@ pub struct Config {
     pub sidebar_width: f32,
     /// Space between the sidebar edge and the conversation, in logical px.
     pub conversation_gap: f32,
-    /// Left space inside a session row of the sidebar, in logical px.
+    /// Right space inside a session row of the sidebar, in logical px.
     pub tab_pad: f32,
     pub theme: String,
     pub animate: bool,

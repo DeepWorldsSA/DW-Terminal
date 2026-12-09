@@ -57,7 +57,7 @@ use winit::window::{CursorIcon, Window, WindowId};
 use font::{GlyphCache, STYLE_BOLD, STYLE_ITALIC};
 use renderer::{Globals, Instance, KIND_COLOR, KIND_CURSOR, KIND_MASK, KIND_RECT, Renderer};
 use session::{Proxy, Session, UserEvent, window_size};
-use sidebar::{Hit, Mark, Row, Status, TabView};
+use sidebar::{Hit, Mark, Place, Row, Status, TabView};
 use theme::{BACKGROUND, TAB_COLORS, Theme, to_linear4};
 
 const PADDING: f32 = 12.0;
@@ -648,6 +648,11 @@ fn build_rows<'a>(tabs: &'a [Tab], active: usize, rename: Option<&'a (usize, Str
             flash: t.flash_level(),
             editing: rename.filter(|r| r.0 == i).map(|r| (r.1.as_str(), selected)),
             note: (!t.note.is_empty()).then_some(t.note.as_str()),
+            place: match &t.sync {
+                TabSync::Held(_) if t.session.as_ref().is_some_and(Session::is_mirror) => Place::Live,
+                TabSync::Held(_) => Place::Elsewhere,
+                _ => Place::Here,
+            },
         }));
     }
     rows
