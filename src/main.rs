@@ -9,6 +9,7 @@ mod chrome;
 mod config;
 mod dwrite;
 mod font;
+mod git;
 mod hook;
 mod input;
 mod launcher;
@@ -316,6 +317,10 @@ struct Tab {
     watchers: Vec<(String, bool)>,
     /// The live view of this tab stopped: no new watch before this time.
     live_retry: Option<Instant>,
+    /// Last start or end of a task, for the age on the second sidebar line.
+    changed_at: Option<Instant>,
+    /// Git branch of the tab folder, read on activation and after each task.
+    branch: Option<String>,
 }
 
 /// Sync state of a Claude tab.
@@ -367,6 +372,8 @@ impl Tab {
             once: Vec::new(),
             watchers: Vec::new(),
             live_retry: None,
+            changed_at: None,
+            branch: None,
         }
     }
 
@@ -404,6 +411,34 @@ impl Tab {
 
     fn display_name(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.title)
+    }
+
+    fn folder(&self) -> Option<std::path::PathBuf> {
+        self.launch.cwd.clone().or_else(|| self.sync_cwd.as_ref().map(std::path::PathBuf::from))
+    }
+
+    fn refresh_branch(&mut self) {
+        self.branch = self.folder().and_then(|d| git::branch(&d));
+    }
+
+    /// Second sidebar line: "BL\ETL · working 4 min", "BL\ETL · waits for you".
+    fn detail(&self) -> String {
+        let folder = self.folder().map(|d| short_path(&d)).unwrap_or_default();
+        let age = self.changed_at.map(|t| age(t.elapsed()));
+        let state = match (self.status(), age) {
+            (Status::Bell, _) => Some("waits for you".to_string()),
+            _ if self.paused => Some("paused".to_string()),
+            (Status::Working, Some(a)) => Some(format!("working {a}")),
+            (Status::Working, None) => Some("working".to_string()),
+            (Status::Finished, Some(a)) => Some(format!("done {a}")),
+            (Status::Idle, Some(a)) => Some(a),
+            _ => None,
+        };
+        match state {
+            Some(st) if !folder.is_empty() => format!("{folder} · {st}"),
+            Some(st) => st,
+            None => folder,
+        }
     }
 
     fn flash_level(&self) -> f32 {
@@ -693,6 +728,8 @@ fn build_rows<'a>(tabs: &'a [Tab], active: usize, rename: Option<&'a (usize, Str
                 TabSync::Held(_) => Place::Elsewhere,
                 _ => Place::Here,
             },
+            // Parked sessions stay on one line: they are many and rarely read.
+            detail: if t.mark.parks() { String::new() } else { t.detail() },
         }));
     }
     rows
@@ -1811,6 +1848,7 @@ impl State {
         let tab = &mut self.tabs[index];
         tab.done = false;
         tab.bell = false;
+        tab.refresh_branch();
         tab.pause_at = None;
         tab.set_paused(false);
         if matches!(tab.sync, TabSync::Held(_)) && !tab.paused {
@@ -2705,50 +2743,68 @@ impl State {
                 let chip_h = (ch + 2.0 * s).round();
                 let chip_y = y + ((ch - chip_h) * 0.5).round();
                 let pad = (7.0 * s).round();
-                // Mode and agents: chips right-aligned, left of the notice; the mode in its own color.
-                let mut right = match &notice {
+                // Chips from the left, after the prompt indent: the mode in the session color, plan usage
+                // as small gauges, then the agents. Claude's notice ("● high") stays right-aligned.
+                let limit = match &notice {
                     Some(n) => ox + n.start as f32 * cw + shift[n.row].0 - (14.0 * s).round(),
                     None => ox + self.cols as f32 * cw,
                 };
-                // (text, text color, background, style, status dot), left to right; the usage chip follows the mode.
-                // The mode takes the session color; the other chips stay neutral, a dot flags a high usage.
-                let mut chips: Vec<(String, [f32; 4], [f32; 4], u8, Option<[f32; 4]>)> = Vec::new();
-                for p in bar.iter().filter(|p| p.kind != annotate::PartKind::Hint) {
-                    if p.kind == annotate::PartKind::Mode {
-                        let tone = mix(accent, theme.colors[theme::FOREGROUND], 0.3);
-                        chips.push((p.text.clone(), to_linear4(tone, 1.0), to_linear4(accent, 0.13), STYLE_BOLD, None));
-                        let usage = self.usage.as_ref().filter(|_| self.show_usage);
-                        if let Some((u, label)) = usage.and_then(|u| u.label().map(|l| (u, l))) {
-                            let dot = match u.peak() {
-                                90.. => Some(to_linear4(theme.colors[NamedColor::Red as usize], 1.0)),
-                                75.. => Some(to_linear4(theme.colors[NamedColor::Yellow as usize], 1.0)),
-                                _ => None,
-                            };
-                            chips.push((label, ui::alpha(fg_default, 0.62), ui::alpha(fg_default, 0.05), 0, dot));
-                        }
-                    } else {
-                        chips.push((p.text.clone(), ui::alpha(fg_default, 0.7), ui::alpha(fg_default, 0.05), 0, None));
-                    }
-                }
-                let dot_d = (ch * 0.32).round();
                 let corner = (5.0 * s).round();
-                for (text, fg, bg, style, dot) in chips.iter().rev() {
-                    let w = ui::styled_width(&self.glyphs, text, *style);
-                    let lead = if dot.is_some() { dot_d + (6.0 * s).round() } else { 0.0 };
-                    let chip = [right - w - lead - 2.0 * pad, chip_y, w + lead + 2.0 * pad, chip_h];
-                    self.term_instances.push(ui::rounded(chip, corner, *bg));
-                    if let Some(c) = dot {
-                        let d = [chip[0] + pad, chip_y + ((chip_h - dot_d) * 0.5).round(), dot_d, dot_d];
-                        self.term_instances.push(ui::rounded(d, dot_d * 0.5, *c));
-                    }
-                    ui::text(&mut overlay, &mut self.glyphs, chip[0] + pad + lead, y, text, *fg, w + cw, *style);
-                    right = chip[0] - (5.0 * s).round();
-                }
-                // Key hints: quiet text from the left.
+                let chip_gap = (5.0 * s).round();
                 let mut x = ox + (MESSAGE_INDENT * cw).round();
+                for p in bar.iter().filter(|p| p.kind != annotate::PartKind::Hint) {
+                    let mode = p.kind == annotate::PartKind::Mode;
+                    let (tone, bg, style) = if mode {
+                        let tone = mix(accent, theme.colors[theme::FOREGROUND], 0.3);
+                        (to_linear4(tone, 1.0), to_linear4(accent, 0.13), STYLE_BOLD)
+                    } else {
+                        (ui::alpha(fg_default, 0.7), ui::alpha(fg_default, 0.05), 0)
+                    };
+                    let w = ui::styled_width(&self.glyphs, &p.text, style);
+                    if x + w + 2.0 * pad > limit {
+                        break;
+                    }
+                    self.term_instances.push(ui::rounded([x, chip_y, w + 2.0 * pad, chip_h], corner, bg));
+                    ui::text(&mut overlay, &mut self.glyphs, x + pad, y, &p.text, tone, w + cw, style);
+                    x += w + 2.0 * pad + chip_gap;
+                    let usage = self.usage.as_ref().filter(|_| mode && self.show_usage);
+                    let gauges: Vec<(&str, u32, String)> = usage
+                        .map(|u| [("5h", u.session), ("week", u.weekly)].into_iter().filter_map(|(n, p)| p.map(|p| (n, p, format!("{p}%")))).collect())
+                        .unwrap_or_default();
+                    if gauges.is_empty() {
+                        continue;
+                    }
+                    // One gauge per window: name, bar, percent. Yellow from 75 %, red from 90 %.
+                    let (bar_w, bar_h) = ((36.0 * s).round(), (4.0 * s).round().max(2.0));
+                    let (inner, between) = ((5.0 * s).round(), (12.0 * s).round());
+                    let item_w = |g: &GlyphCache, n: &str, pct: &str| ui::text_width(g, n) + inner + bar_w + inner + ui::text_width(g, pct);
+                    let total = gauges.iter().map(|(n, _, pct)| item_w(&self.glyphs, n, pct)).sum::<f32>() + (gauges.len() - 1) as f32 * between;
+                    if x + total + 2.0 * pad > limit {
+                        continue;
+                    }
+                    self.term_instances.push(ui::rounded([x, chip_y, total + 2.0 * pad, chip_h], corner, ui::alpha(fg_default, 0.05)));
+                    let mut gx = x + pad;
+                    for (n, pct, label) in &gauges {
+                        gx = ui::text(&mut overlay, &mut self.glyphs, gx, y, n, ui::alpha(fg_default, 0.62), 8.0 * cw, 0) + inner;
+                        let by = chip_y + ((chip_h - bar_h) * 0.5).round();
+                        self.term_instances.push(ui::rounded([gx, by, bar_w, bar_h], bar_h * 0.5, ui::alpha(fg_default, 0.14)));
+                        let level = match pct {
+                            90.. => NamedColor::Red,
+                            75.. => NamedColor::Yellow,
+                            _ => NamedColor::Green,
+                        };
+                        let fill = (bar_w * (*pct).min(100) as f32 / 100.0).round().max(bar_h);
+                        self.term_instances.push(ui::rounded([gx, by, fill, bar_h], bar_h * 0.5, to_linear4(theme.colors[level as usize], 0.9)));
+                        gx += bar_w + inner;
+                        gx = ui::text(&mut overlay, &mut self.glyphs, gx, y, label, ui::alpha(fg_default, 0.62), 5.0 * cw, 0) + between;
+                    }
+                    x += total + 2.0 * pad + chip_gap;
+                }
+                // Key hints: quiet text after the chips.
+                x += (11.0 * s).round();
                 for p in bar.iter().filter(|p| p.kind == annotate::PartKind::Hint) {
                     let w = ui::text_width(&self.glyphs, &p.text);
-                    if x + w > right - (16.0 * s).round() {
+                    if x + w > limit - (16.0 * s).round() {
                         break;
                     }
                     ui::text(&mut overlay, &mut self.glyphs, x, y, &p.text, ui::alpha(fg_default, 0.4), w + cw, 0);
@@ -3503,6 +3559,12 @@ impl State {
             let working = tab.working();
             running |= working;
             changed |= working != tab.was_working;
+            if working != tab.was_working {
+                tab.changed_at = Some(Instant::now());
+                if !working {
+                    tab.refresh_branch();
+                }
+            }
             // Parked sessions finish quietly: no breath for done or set-aside work.
             if tab.was_working && !working && !tab.mark.parks() {
                 finished = true;
@@ -3647,6 +3709,22 @@ fn action_key(key: PhysicalKey) -> Option<usize> {
     DIGITS.iter().position(|d| *d == code)
 }
 
+/// The last two parts of a path: "BL\ETL".
+fn short_path(p: &std::path::Path) -> String {
+    let parts: Vec<String> = p.components().rev().take(2).map(|c| c.as_os_str().to_string_lossy().trim_end_matches(['\\', '/']).to_string()).collect();
+    parts.into_iter().rev().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(std::path::MAIN_SEPARATOR_STR)
+}
+
+/// "now", "4 min", "2 h", "3 d".
+fn age(d: Duration) -> String {
+    match d.as_secs() / 60 {
+        0 => "now".to_string(),
+        m @ 1..60 => format!("{m} min"),
+        m @ 60..1440 => format!("{} h", m / 60),
+        m => format!("{} d", m / 1440),
+    }
+}
+
 /// Second line of an action tile: "pwsh · BL\ETL", or "claude · this tab".
 fn action_meta(a: &actions::Action) -> String {
     let program = match a.program {
@@ -3656,10 +3734,7 @@ fn action_meta(a: &actions::Action) -> String {
     if a.target == actions::Target::Current {
         return format!("{program} · this tab");
     }
-    let folder = a.cwd.as_deref().map(|p| {
-        let parts: Vec<String> = p.components().rev().take(2).map(|c| c.as_os_str().to_string_lossy().trim_end_matches('\\').to_string()).collect();
-        parts.into_iter().rev().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(std::path::MAIN_SEPARATOR_STR)
-    });
+    let folder = a.cwd.as_deref().map(short_path);
     match folder {
         Some(f) if !f.is_empty() => format!("{program} · {f}"),
         _ => program.to_string(),
@@ -3936,7 +4011,16 @@ impl App {
             viewer::draw(&mut st.frame_instances, &mut st.glyphs, &self.themes[self.theme], &l, &st.viewer, st.viewer_hover, accent, time);
         }
         let chrome = st.chrome();
-        let title = st.tabs[st.active].display_name().to_string();
+        let active_tab = &st.tabs[st.active];
+        let title = active_tab.display_name().to_string();
+        let folder = active_tab.folder().map(|d| short_path(&d));
+        let branch = active_tab.branch.clone();
+        let header = chrome::Header {
+            name: &title,
+            color: to_linear4(active_tab.accent(), 1.0),
+            folder: folder.as_deref(),
+            branch: branch.as_deref(),
+        };
         let title_x = st.origin().0;
         let maximized = st.window.is_maximized();
         chrome::draw(
@@ -3946,7 +4030,7 @@ impl App {
             &chrome,
             st.chrome_hover,
             maximized,
-            &title,
+            &header,
             title_x,
         );
         let quick_rect = st.quick_rect();

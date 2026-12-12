@@ -3,7 +3,7 @@ use unicode_width::UnicodeWidthChar;
 use crate::font::{GlyphCache, STYLE_BOLD, STYLE_SMALL};
 use crate::renderer::{Instance, KIND_OUTLINE};
 use crate::theme::{FOREGROUND, Theme, to_linear4};
-use crate::ui::{Rect, alpha, glyph_centered, inside, rect, rounded, text, text_width};
+use crate::ui::{Rect, alpha, glyph_centered, inside, rect, rounded, styled_width, text, text_centered, text_width};
 
 pub const MIN_WIDTH: f32 = 170.0;
 pub const MAX_WIDTH: f32 = 480.0;
@@ -18,6 +18,8 @@ const HANDLE: f32 = 5.0;
 const LEFT_PAD: f32 = 8.0;
 /// Room above the panel for the macOS window buttons, in logical px.
 const TOP_INSET: f32 = if cfg!(target_os = "macos") { 24.0 } else { 0.0 };
+/// Amber of a session that waits for the user. Same hue in every theme.
+const BELL: [f32; 4] = [0.96, 0.70, 0.32, 1.0];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
@@ -94,6 +96,8 @@ pub struct TabView<'a> {
     /// Sync state after the title, dimmed ("sync 40 %", "on PC-X").
     pub note: Option<&'a str>,
     pub place: Place,
+    /// Second line, small and dimmed: folder, state and age. Empty: a one-line row.
+    pub detail: String,
 }
 
 /// Where the conversation of a tab runs.
@@ -169,6 +173,8 @@ impl Layout {
         let settings = [left, height - margin - button_h, full_w, button_h];
         let label_y = top + button_h + section;
         let item_h = cell_h + 2.0 * inner;
+        // Two-line row: title and detail, with a tighter pad.
+        let item2_h = 2.0 * cell_h + 2.0 * (7.0 * s).round();
         let list_top = label_y + cell_h + gap;
         // Action tiles: a grid of two lines each (name, then program and folder), in a block that
         // ends one gap above the settings button. One column when the panel is too narrow for two.
@@ -206,8 +212,9 @@ impl Layout {
                     in_group = true;
                 }
                 Row::Tab(t) => {
-                    rects.push((Some(t.index), [left, y, full_w, item_h], t.mark == Mark::ToTest));
-                    y += item_h + if in_group { (2.0 * s).round() } else { gap };
+                    let h = if t.detail.is_empty() { item_h } else { item2_h };
+                    rects.push((Some(t.index), [left, y, full_w, h], t.mark == Mark::ToTest));
+                    y += h + if in_group { (2.0 * s).round() } else { gap };
                 }
             }
         }
@@ -330,10 +337,10 @@ pub struct ActionTile<'a> {
     pub color: [f32; 4],
 }
 
-/// Action tile height (name and meta lines) and "+" tile height (one line).
+/// Action tile height and "+" tile height: one line each.
 fn tile_heights(s: f32, cell_h: f32) -> (f32, f32) {
     let pad = (7.0 * s).round();
-    (2.0 * cell_h + 2.0 * pad, cell_h + 2.0 * (5.0 * s).round())
+    (cell_h + 2.0 * pad, cell_h + 2.0 * (5.0 * s).round())
 }
 
 /// A full-width button: label on the left, shortcut hint on the right.
@@ -552,6 +559,7 @@ pub fn draw(
         let hovered = matches!(d.hover, Some(Hit::Select(j) | Hit::Close(j) | Hit::Approve(j)) if j == i);
         let quiet: f32 = if tab.mark.parks() && !tab.active { 0.55 } else { 1.0 };
         let finished = matches!(tab.status, Status::Finished | Status::Bell);
+        let bell = tab.status == Status::Bell;
 
         if tab.active {
             out.push(rounded(r, radius, alpha(tab.color, 0.16)));
@@ -559,13 +567,14 @@ pub fn draw(
             out.push(rounded(r, radius, alpha(fg, 0.06)));
         }
         if finished && !tab.active {
-            breathing_fill(out, r, radius, tab.color, i as f32 * 1.7);
+            breathing_fill(out, r, radius, if bell { BELL } else { tab.color }, i as f32 * 1.7);
         }
         if tab.flash > 0.005 {
             out.push(rounded(r, radius, alpha(tab.color, 0.5 * tab.flash)));
         }
 
-        let line = r[1] + ((r[3] - ch) * 0.5).round();
+        let two_lines = !tab.detail.is_empty();
+        let line = if two_lines { r[1] + (7.0 * s).round() } else { r[1] + ((r[3] - ch) * 0.5).round() };
         let lead_x;
         if tab.mark == Mark::None {
             // Session color stripe and status dot.
@@ -577,15 +586,24 @@ pub fn draw(
                 stripe_w * 0.5,
                 alpha(tab.color, stripe_a),
             ));
-            let dot = (3.5 * s).round();
-            let dot_cx = r[0] + l.inner + stripe_w + dot;
-            let dot_color = match tab.status {
-                Status::Working | Status::Finished => tab.color,
-                Status::Bell => [0.91, 0.75, 0.49, 1.0],
-                Status::Idle => alpha(fg, 0.25),
-            };
-            out.push(rounded([dot_cx - dot, line + ch * 0.5 - dot, 2.0 * dot, 2.0 * dot], dot, dot_color));
-            lead_x = dot_cx + dot;
+            // State icon on the title line: spinner, amber "!", star, pause bars or a quiet dot.
+            let size = (ch * 0.8).round();
+            let c = [r[0] + l.inner + stripe_w, line + ((ch - size) * 0.5).round(), size, size];
+            match tab.status {
+                Status::Working => spinner(out, c, (1.4 * s).max(1.0), tab.color, d.time),
+                Status::Bell => {
+                    out.push(rounded(c, size * 0.5, BELL));
+                    glyph_centered(out, glyphs, c, '!', panel, STYLE_BOLD);
+                }
+                _ if tab.paused => pause_icon(out, c, s, alpha(tab.color, 0.7)),
+                Status::Finished => glyph_centered(out, glyphs, c, '✦', alpha(tab.color, 0.9), 0),
+                Status::Idle => {
+                    let dot = (3.0 * s).round();
+                    let (cx, cy) = (c[0] + size * 0.5, c[1] + size * 0.5);
+                    out.push(rounded([cx - dot, cy - dot, 2.0 * dot, 2.0 * dot], dot, alpha(fg, 0.30)));
+                }
+            }
+            lead_x = c[0] + size;
         } else {
             let size = (ch * 0.8).round();
             let cx = r[0] + l.inner + size * 0.5;
@@ -640,6 +658,10 @@ pub fn draw(
                 text(out, glyphs, x, line, note, alpha(fg, 0.4 * quiet), right - x, 0);
             }
         }
+        if two_lines {
+            let color = if bell { alpha(BELL, 0.95) } else { alpha(fg, 0.5 * quiet) };
+            text(out, glyphs, text_x, line + ch, &tab.detail, color, right - text_x, STYLE_SMALL);
+        }
 
         if to_test {
             let hot = d.hover == Some(Hit::Approve(i));
@@ -656,6 +678,8 @@ pub fn draw(
             glyph_centered(out, glyphs, side, '×', if close_hot { fg } else { alpha(fg, 0.5) }, 0);
         } else if tab.place != Place::Here {
             place_icon(out, side, tab.place, s, alpha(fg, 0.6 * quiet));
+        } else if tab.mark == Mark::None {
+            // Unmarked rows show their state on the left.
         } else if tab.status == Status::Working {
             spinner(out, side, (1.4 * s).max(1.0), tab.color, d.time);
         } else if tab.paused {
@@ -681,8 +705,8 @@ pub fn draw(
         ));
     }
 
-    // Action tiles: the session color stripe on the left, name, then program and folder dimmed.
-    // Bottom right: the Ctrl+Shift+N shortcut, or a spinner just after a launch.
+    // Action tiles, one line: color stripe, name, program and folder when they fit, then the
+    // Ctrl+Shift+N shortcut on the right, or a spinner just after a launch.
     for (i, r) in l.tiles.iter().enumerate() {
         let r = *r;
         let Some(a) = actions.get(i) else {
@@ -702,17 +726,22 @@ pub fn draw(
 
         let pad = (7.0 * s).round();
         let x = r[0] + stripe_w + (9.0 * s).round();
-        // The badge sits on the meta line: the name keeps the full tile width.
-        let badge = [r[0] + r[2] - pad - ch, r[1] + pad + ch, ch, ch];
-        text(out, glyphs, x, r[1] + pad, a.name, fg, r[0] + r[2] - pad - x, 0);
-        let meta_room = badge[0] - (4.0 * s).round() - x;
-        text(out, glyphs, x, r[1] + pad + ch, &a.meta, alpha(fg, if hot { 0.6 } else { 0.4 }), meta_room, STYLE_SMALL);
+        let ty = r[1] + ((r[3] - ch) * 0.5).round();
+        let key = if i < 9 { format!("^⇧{}", i + 1) } else { String::new() };
+        let key_w = if key.is_empty() { ch } else { styled_width(glyphs, &key, STYLE_SMALL) + 2.0 * (4.0 * s).round() };
+        let badge = [r[0] + r[2] - pad - key_w, ty, key_w, ch];
+        let name_room = badge[0] - (6.0 * s).round() - x;
+        let end = text(out, glyphs, x, ty, a.name, fg, name_room, 0);
+        let meta_x = end + (8.0 * s).round();
+        let meta_w = styled_width(glyphs, &a.meta, STYLE_SMALL);
+        if meta_x + meta_w <= badge[0] - (6.0 * s).round() {
+            text(out, glyphs, meta_x, ty, &a.meta, alpha(fg, if hot { 0.6 } else { 0.4 }), meta_w + cw, STYLE_SMALL);
+        }
         if d.launched == Some(i) {
-            spinner(out, badge, (1.4 * s).max(1.0), a.color, d.time);
-        } else if i < 9 {
+            spinner(out, [badge[0] + badge[2] - ch, ty, ch, ch], (1.4 * s).max(1.0), a.color, d.time);
+        } else if !key.is_empty() {
             out.push(rounded(badge, (4.0 * s).round(), alpha(fg, if hot { 0.12 } else { 0.07 })));
-            let digit = char::from(b'1' + i as u8);
-            glyph_centered(out, glyphs, badge, digit, alpha(fg, if hot { 0.75 } else { 0.45 }), STYLE_SMALL);
+            text_centered(out, glyphs, badge, ty, &key, alpha(fg, if hot { 0.75 } else { 0.5 }), STYLE_SMALL);
         }
     }
 

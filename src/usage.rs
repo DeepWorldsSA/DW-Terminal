@@ -1,4 +1,4 @@
-// Plan usage for the mode bar chip. Source: the endpoint behind Claude Code's /usage, polled every
+// Plan usage for the gauges of the mode bar. Source: the endpoint behind Claude Code's /usage, polled every
 // 5 minutes with the user's Claude OAuth token, plus the usage notices Claude prints.
 use std::io::Write;
 use std::path::PathBuf;
@@ -24,19 +24,6 @@ pub struct Usage {
 }
 
 impl Usage {
-    /// "5h 23% · week 93%".
-    pub fn label(&self) -> Option<String> {
-        let parts: Vec<String> = [("5h", self.session), ("week", self.weekly)]
-            .iter()
-            .filter_map(|(name, p)| p.map(|p| format!("{name} {p}%")))
-            .collect();
-        (!parts.is_empty()).then(|| parts.join(" · "))
-    }
-
-    pub fn peak(&self) -> u32 {
-        self.session.unwrap_or(0).max(self.weekly.unwrap_or(0))
-    }
-
     /// Takes the numbers of a notice such as "You've used 90% of your weekly limit · resets Nov 30, 5pm".
     /// Returns false when the text is not a usage notice.
     pub fn merge_notice(&mut self, text: &str) -> bool {
@@ -143,8 +130,6 @@ mod tests {
         let json = r#"{"five_hour":{"utilization":23.0,"resets_at":"x"},"seven_day":{"utilization":92.6,"resets_at":"y"},"seven_day_opus":null}"#;
         let u = parse_api(json).expect("usage");
         assert_eq!(u, Usage { session: Some(23), weekly: Some(93) });
-        assert_eq!(u.label().as_deref(), Some("5h 23% · week 93%"));
-        assert_eq!(u.peak(), 93);
         assert_eq!(parse_api(r#"{"five_hour":null,"seven_day":null}"#), None);
     }
 

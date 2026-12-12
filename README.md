@@ -18,6 +18,8 @@ works, which one waits for you, and what is left to test.
 
 ### Sessions
 - A sidebar with one tab per session. Each tab has its own color. Double-click to rename.
+- A second line under each name: folder, state and age (`BL\ETL · working 4 min`).
+- The title strip shows the active session: color, name, folder and git branch.
 - **New session** (`Ctrl+T`). Right-click it for the launcher: other folders, favorites, recents,
   and launch modes (new, continue, resume, plain shell).
 - **Session restore.** On close, every tab is saved with its name, color, state and Claude
@@ -25,7 +27,8 @@ works, which one waits for you, and what is left to test.
   (`claude --resume`).
 
 ### Know where each task is
-- A spinner while Claude works.
+- A state icon left of each name: a spinner while Claude works, an amber `!` when it waits for you,
+  a ✦ when a task is done.
 - When a task finishes in a background tab, the tab lights up, then breathes slowly with a small ✦
   until you open it. The taskbar icon flashes.
 - An optional chime when a task finishes and the window is in the background, or only when all
@@ -41,7 +44,8 @@ works, which one waits for you, and what is left to test.
 ### Reading Claude
 - Code blocks and `Update` diffs in framed panels with an accent bar.
 - Your messages in soft cards; the prompt in a rounded panel.
-- The mode line in compact chips above the prompt: `⏵⏵ auto`, `← 1 agent`, next to the effort.
+- The mode line in compact chips on the left above the prompt: `⏵⏵ auto`, `← 1 agent`. Plan usage
+  (5 h and week) as small gauges: yellow from 75 %, red from 90 %.
 - Command suggestions (`/`) in a floating card, the selected command highlighted.
 - Agent teams: the list of teammates in one card, with who works, who idles and the token count.
 - URLs and file paths (`C:\...\report.html`, `src/main.rs:120`) open on click, even when they wrap.
@@ -129,7 +133,7 @@ version is available. Turn it off in **Settings → Automatic updates**.
 | Double-click a tab | Rename it |
 | Right-click a tab | To test, Done, Set aside |
 | Right-click **New session** | Launcher |
-| `Ctrl+Shift+1` … `Ctrl+Shift+9` | Run the action of that tile (number shown on the tile) |
+| `Ctrl+Shift+1` … `Ctrl+Shift+9` | Run the action of that tile (shortcut shown on the tile) |
 | Right-click an action tile | Edit the action |
 
 ## Settings and data

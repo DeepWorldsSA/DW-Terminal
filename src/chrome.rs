@@ -3,7 +3,7 @@ use winit::window::ResizeDirection;
 use crate::font::{GlyphCache, STYLE_SMALL};
 use crate::renderer::Instance;
 use crate::theme::{FOREGROUND, Theme, to_linear4};
-use crate::ui::{Rect, alpha, glyph_centered, inside, rect, text};
+use crate::ui::{Rect, alpha, glyph_centered, inside, rect, rounded, styled_width, text};
 
 /// Height of the custom title strip, in logical px.
 pub const TITLE_H: f32 = 34.0;
@@ -19,6 +19,15 @@ pub enum Hit {
     Close,
     Drag,
     Resize(ResizeDirection),
+}
+
+/// What the title strip says about the active session.
+pub struct Header<'a> {
+    pub name: &'a str,
+    pub color: [f32; 4],
+    /// Short folder ("BL\ETL") and git branch, each drawn as a chip after the name.
+    pub folder: Option<&'a str>,
+    pub branch: Option<&'a str>,
 }
 
 /// Window chrome: the title strip over the terminal area and the three window buttons.
@@ -88,25 +97,34 @@ pub fn draw(
     c: &Chrome,
     hover: Option<Hit>,
     maximized: bool,
-    title: &str,
+    header: &Header,
     title_x: f32,
 ) {
     let s = c.s;
     let fg = to_linear4(theme.colors[FOREGROUND], 1.0);
     let ch = glyphs.cell_h;
 
-    // Session title, small and quiet, on the strip.
+    // Session color dot, name, then folder and branch chips. The right part stays free for the quick mark.
     let ty = c.strip[1] + ((c.strip[3] - ch) * 0.5).round();
-    text(
-        out,
-        glyphs,
-        title_x,
-        ty,
-        title,
-        alpha(fg, 0.40),
-        c.buttons_x() - title_x - (140.0 * s),
-        STYLE_SMALL,
-    );
+    let limit = c.buttons_x() - (140.0 * s);
+    let dot = (4.0 * s).round();
+    let cy = c.strip[1] + (c.strip[3] * 0.5).round();
+    out.push(rounded([title_x, cy - dot, 2.0 * dot, 2.0 * dot], dot, header.color));
+    let name_x = title_x + 2.0 * dot + (8.0 * s).round();
+    let mut x = text(out, glyphs, name_x, ty, header.name, alpha(fg, 0.85), limit - name_x, 0) + (10.0 * s).round();
+    let pad = (7.0 * s).round();
+    let chip_h = (ch + 2.0 * s).round();
+    let chip_y = cy - (chip_h * 0.5).round();
+    let chips = [(header.folder, alpha(fg, 0.6)), (header.branch, alpha(header.color, 0.9))];
+    for (label, color) in chips.iter().filter_map(|(l, c)| l.map(|l| (l, *c))) {
+        let w = styled_width(glyphs, label, STYLE_SMALL);
+        if x + w + 2.0 * pad > limit {
+            break;
+        }
+        out.push(rounded([x, chip_y, w + 2.0 * pad, chip_h], (5.0 * s).round(), alpha(fg, 0.06)));
+        text(out, glyphs, x + pad, ty, label, color, w + pad, STYLE_SMALL);
+        x += w + 2.0 * pad + (6.0 * s).round();
+    }
 
     let line = s.max(1.0).round();
     let buttons: &[Rect] = if NATIVE_FRAME { &[] } else { &c.buttons };
