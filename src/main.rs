@@ -1222,7 +1222,7 @@ impl State {
                 Some((l.url.clone(), format!("{above}\n{lead}")))
             })
             .collect();
-        self.tabs[index].artifacts.update(found, cols)
+        self.tabs[index].artifacts.update(found, cols, Instant::now())
     }
 
     /// New artifacts of the owner session load in the panel; the same page printed again reloads it.
@@ -5090,6 +5090,12 @@ impl ApplicationHandler<UserEvent> for App {
                 if link != st.link_hover {
                     st.link_hover = link;
                     st.mark_dirty();
+                    // The mouse goes to an artifact: start the WebView now, the click then shows the page at once.
+                    if let Some(i) = link.filter(|_| self.config.viewer) {
+                        if viewer::viewable(&st.links[i].url).is_some() {
+                            st.viewer.warm(&st.window, &st.proxy);
+                        }
+                    }
                 }
                 let icon = match hover {
                     Some(Hit::Resize) => CursorIcon::ColResize,

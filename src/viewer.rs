@@ -61,6 +61,8 @@ pub struct Viewer {
 
 /// Two reloads of the same page keep at least this gap.
 const RELOAD_GAP: Duration = Duration::from_millis(1500);
+/// Page of a WebView started before its first open.
+const BLANK: &str = "about:blank";
 
 /// Cheap test before `viewable`: artifacts and links that end in .html.
 pub fn candidate(link: &str) -> bool {
@@ -102,17 +104,25 @@ pub struct Tracker {
     keys: HashSet<(String, String)>,
     cols: usize,
     seeded: bool,
+    /// After a width change, until the app has printed its screen again at the new width.
+    reflow_until: Option<Instant>,
 }
+
+/// Claude Code prints its whole screen again after a resize: links in new places are not new.
+const REFLOW: Duration = Duration::from_millis(2500);
 
 impl Tracker {
     /// Takes the links on the live screen, top to bottom, and returns the new ones.
-    /// The first call, and the first call after the width changes (text reflows), only learns.
-    pub fn update(&mut self, found: Vec<(String, String)>, cols: usize) -> Vec<String> {
+    /// The first call only learns, and so do the calls for REFLOW after the width changes.
+    pub fn update(&mut self, found: Vec<(String, String)>, cols: usize, now: Instant) -> Vec<String> {
         if self.keys.len() > 4000 {
             self.keys.clear();
             self.seeded = false;
         }
-        let learn = !self.seeded || cols != self.cols;
+        if self.seeded && cols != self.cols {
+            self.reflow_until = Some(now + REFLOW);
+        }
+        let learn = !self.seeded || self.reflow_until.is_some_and(|t| now < t);
         self.seeded = true;
         self.cols = cols;
         let mut fresh = Vec::new();
@@ -178,12 +188,24 @@ impl Viewer {
     }
 
     /// Reloads the page after the session printed its address again, at most once per RELOAD_GAP.
+    /// A page that still loads is not reloaded: the reload would cancel its first navigation.
     pub fn refresh(&mut self) {
-        if self.reloaded_at.is_some_and(|t| t.elapsed() < RELOAD_GAP) {
+        if self.loading || self.reloaded_at.is_some_and(|t| t.elapsed() < RELOAD_GAP) {
             return;
         }
         self.reloaded_at = Some(Instant::now());
         self.reload();
+    }
+
+    /// Starts the WebView, hidden, before the first open: WebView2 takes most of a second to start.
+    pub fn warm(&mut self, window: &Window, proxy: &EventLoopProxy<UserEvent>) {
+        if self.view.is_some() {
+            return;
+        }
+        crate::log_line("viewer: warm");
+        if let Err(e) = self.build(window, proxy, BLANK, [0.0, 0.0, 1.0, 1.0], false) {
+            crate::log_line(&format!("viewer: {e}"));
+        }
     }
 
     /// Opens the panel on `url`. `body` is the WebView rect in physical px; `bg` paints it before the page.
@@ -192,21 +214,34 @@ impl Viewer {
         self.loading = true;
         self.bg = bg;
         self.requested = url.to_string();
+        // The page asked for now is fresh: the same address printed again just after does not reload it.
+        self.reloaded_at = Some(Instant::now());
         if self.url != url {
             self.url = url.to_string();
             self.title.clear();
         }
         self.stamp = file_path(url).and_then(|p| modified(&p).map(|t| (p, t)));
         if let Some(view) = &self.view {
+            let _ = view.set_background_color((bg.0, bg.1, bg.2, 255));
             let _ = view.load_url(url);
             let _ = view.set_visible(true);
             self.set_bounds(body);
             return;
         }
+        if let Err(e) = self.build(window, proxy, url, body, true) {
+            crate::log_line(&format!("viewer: {e}"));
+            self.open = false;
+            crate::annotate::open_url(url);
+        }
+    }
+
+    fn build(&mut self, window: &Window, proxy: &EventLoopProxy<UserEvent>, url: &str, body: Rect, visible: bool) -> wry::Result<()> {
+        let bg = self.bg;
         let (title_proxy, load_proxy) = (proxy.clone(), proxy.clone());
-        let built = WebViewBuilder::new_with_web_context(&mut self.context)
+        let view = WebViewBuilder::new_with_web_context(&mut self.context)
             .with_url(url)
             .with_bounds(bounds(body))
+            .with_visible(visible)
             .with_background_color((bg.0, bg.1, bg.2, 255))
             .with_focused(false)
             .with_document_title_changed_handler(move |t| {
@@ -221,15 +256,9 @@ impl Viewer {
                 crate::annotate::open_url(&url);
                 NewWindowResponse::Deny
             })
-            .build_as_child(window);
-        match built {
-            Ok(view) => self.view = Some(view),
-            Err(e) => {
-                crate::log_line(&format!("viewer: {e}"));
-                self.open = false;
-                crate::annotate::open_url(url);
-            }
-        }
+            .build_as_child(window)?;
+        self.view = Some(view);
+        Ok(())
     }
 
     /// Hides the panel; the page and the sign-in stay for the next open.
@@ -276,8 +305,11 @@ impl Viewer {
         }
     }
 
+    /// The blank page of `warm` reports nothing: it is not the page on screen.
     pub fn on_event(&mut self, e: ViewerEvent) {
         match e {
+            ViewerEvent::Title(t) if t == BLANK || !self.open => {}
+            ViewerEvent::Loading(_, url) if url == BLANK || !self.open => {}
             ViewerEvent::Title(t) => self.title = t,
             ViewerEvent::Loading(started, url) => {
                 self.loading = started;
@@ -385,9 +417,14 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, theme: &Theme, l: 
     let tx = l.buttons[1][0] + l.buttons[1][2] + (10.0 * s).round();
     let room = l.buttons[2][0] - (10.0 * s).round() - tx;
     let ty = h[1] + ((h[3] - ch) * 0.5).round();
-    let label = v.label();
-    let shown = if label.is_empty() { "Viewer".to_string() } else { label };
-    text(out, glyphs, tx, ty, &shown, alpha(fg, 0.85), room, STYLE_BOLD);
+    // A button under the mouse says what it does in place of the title: the WebView would cover a tooltip below.
+    if let Some(hint) = hover.and_then(|h| hint(h, v.locked)) {
+        text(out, glyphs, tx, ty, hint, alpha(fg, 0.6), room, 0);
+    } else {
+        let label = v.label();
+        let shown = if label.is_empty() { "Viewer".to_string() } else { label };
+        text(out, glyphs, tx, ty, &shown, alpha(fg, 0.85), room, STYLE_BOLD);
+    }
 
     if v.loading {
         // A short accent segment sweeping the bottom of the header.
@@ -400,6 +437,19 @@ pub fn draw(out: &mut Vec<Instance>, glyphs: &mut GlyphCache, theme: &Theme, l: 
             out.push(rect([x0, h[1] + h[3] - 2.0 * line, x1 - x0, 2.0 * line], alpha(accent, 0.9)));
         }
     }
+}
+
+fn hint(hit: ViewerHit, locked: bool) -> Option<&'static str> {
+    Some(match hit {
+        ViewerHit::Back => "Back",
+        ViewerHit::Reload => "Reload",
+        ViewerHit::Lock if locked => "Unlock: each tab shows its own page",
+        ViewerHit::Lock => "Lock: keep this page on every tab",
+        ViewerHit::Browser => "Open in the browser",
+        ViewerHit::Close if cfg!(target_os = "macos") => "Close  (⌘⇧A)",
+        ViewerHit::Close => "Close  (Ctrl+Shift+A)",
+        ViewerHit::Resize | ViewerHit::Header => return None,
+    })
 }
 
 /// Padlock drawn from rects: a body and a shackle, the shackle raised and open when unlocked.
@@ -458,14 +508,17 @@ mod tests {
     #[test]
     fn tracker_reports_new_links_only() {
         let k = |u: &str, c: &str| (u.to_string(), c.to_string());
+        let now = Instant::now();
         let mut t = Tracker::default();
-        assert!(t.update(vec![k("a", "x")], 80).is_empty(), "first pass learns");
-        assert!(t.update(vec![k("a", "x")], 80).is_empty());
-        assert_eq!(t.update(vec![k("a", "x"), k("b", "y")], 80), vec!["b".to_string()]);
+        assert!(t.update(vec![k("a", "x")], 80, now).is_empty(), "first pass learns");
+        assert!(t.update(vec![k("a", "x")], 80, now).is_empty());
+        assert_eq!(t.update(vec![k("a", "x"), k("b", "y")], 80, now), vec!["b".to_string()]);
         // Same address, new place: printed again.
-        assert_eq!(t.update(vec![k("a", "z")], 80), vec!["a".to_string()]);
-        // Reflow: learn only.
-        assert!(t.update(vec![k("c", "w")], 100).is_empty());
+        assert_eq!(t.update(vec![k("a", "z")], 80, now), vec!["a".to_string()]);
+        // Reflow: learn only, also when the app prints its screen again a moment later.
+        assert!(t.update(vec![k("c", "w")], 100, now).is_empty());
+        assert!(t.update(vec![k("c", "w2")], 100, now + Duration::from_millis(600)).is_empty());
+        assert_eq!(t.update(vec![k("d", "v")], 100, now + REFLOW), vec!["d".to_string()]);
     }
 
     #[test]
