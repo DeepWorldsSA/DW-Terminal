@@ -198,6 +198,19 @@ fn spread_rows(dy: &mut [f32], items: &[(usize, usize)], gap: f32, cap: f32) {
     }
 }
 
+/// The rows above the spread lists move up together: by whole rows, so the title strip never cuts the top row in half.
+/// `list_top` is the first row of the first list: its rows keep their spacing.
+fn snap_top(dy: &mut [f32], ch: f32, list_top: usize) {
+    let Some(&lift) = dy.first().filter(|&&d| d < 0.0) else {
+        return;
+    };
+    let extra = (lift / ch).floor() * ch - lift;
+    let block = dy[..list_top.min(dy.len())].iter().take_while(|&&d| d == lift).count();
+    for d in &mut dy[..block] {
+        *d += extra;
+    }
+}
+
 /// Cells a column moves left: the hidden URL parts of the chips before it. `pull` is sorted.
 fn pulled(pull: &[(usize, usize)], col: usize) -> usize {
     pull.iter().filter(|&&(from, _)| col >= from).map(|&(_, k)| k).sum()
@@ -2560,6 +2573,9 @@ impl State {
         }
         let agent_items: Vec<(usize, usize)> = agents.iter().map(|a| (a.row, a.row)).collect();
         spread_rows(&mut spread, &agent_items, gap, 2.0 * ch);
+        if let Some(list_top) = menus.iter().map(|m| m.first).chain(agents.first().map(|a| a.row)).min() {
+            snap_top(&mut spread, ch, list_top);
+        }
         let spans = annotate::code_spans(&grid, input_top, &links);
         links.extend(spans);
         let hover_url = self.link_hover.and_then(|h| self.links.get(h)).map(|l| l.url.clone());
@@ -5764,6 +5780,18 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rows_above_a_long_list_move_by_whole_rows() {
+        // 28 menu items: 27 gaps of 1 px lift the rows above by 27 px, more than a row of 20 px.
+        let mut dy = vec![0.0f32; 40];
+        let items: Vec<(usize, usize)> = (10..38).map(|r| (r, r)).collect();
+        super::spread_rows(&mut dy, &items, 8.0, 40.0);
+        assert_eq!(dy[0], -27.0);
+        super::snap_top(&mut dy, 20.0, 10);
+        assert!(dy[..10].iter().all(|&d| d == -40.0), "{:?}", &dy[..10]);
+        assert_eq!(dy[10], -27.0, "the list keeps its spacing");
+    }
+
     #[test]
     #[cfg(windows)]
     fn npm_shim_target() {
