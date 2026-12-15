@@ -12,6 +12,7 @@ mod font;
 mod git;
 mod hook;
 mod input;
+mod keep;
 mod launcher;
 mod live;
 mod menu;
@@ -43,7 +44,7 @@ use std::time::{Duration, Instant};
 use alacritty_terminal::event::Event as TermEvent;
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
-use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::selection::SelectionType;
 use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
@@ -198,6 +199,15 @@ fn spread_rows(dy: &mut [f32], items: &[(usize, usize)], gap: f32, cap: f32) {
     }
 }
 
+/// Area a selection starts in. Claude's prompt is a text field: a drag that starts in its text stays in it,
+/// and a drag that starts in the conversation stops above the prompt area.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SelZone {
+    Free,
+    Conversation,
+    Prompt,
+}
+
 /// The rows above the spread lists move up together: by whole rows, so the title strip never cuts the top row in half.
 /// `list_top` is the first row of the first list: its rows keep their spacing.
 fn snap_top(dy: &mut [f32], ch: f32, list_top: usize) {
@@ -313,6 +323,8 @@ struct Tab {
     viewer_url: String,
     viewer_open: bool,
     artifacts: viewer::Tracker,
+    /// The user's selection, put back after the app redraws the lines under it.
+    kept: Option<keep::Kept>,
     sync: TabSync,
     /// Folder of the PC that created the tab, for a tab from the shared list.
     sync_cwd: Option<String>,
@@ -376,6 +388,7 @@ impl Tab {
             viewer_url: String::new(),
             viewer_open: false,
             artifacts: viewer::Tracker::default(),
+            kept: None,
             sync: TabSync::Off,
             sync_cwd: None,
             from_remote: false,
@@ -890,6 +903,10 @@ struct State {
     row_top: Vec<Option<f32>>,
     /// Claude's input box on screen: (top rule, bottom rule) screen rows.
     prompt_box: Option<(usize, usize)>,
+    /// First screen row of the prompt area: a selection made in the conversation stops above it.
+    prompt_floor: Option<usize>,
+    /// Where the current drag started: it selects only in that area.
+    sel_zone: SelZone,
     /// Ctrl+A selected the whole prompt: upper bound of its chars, for a later erase.
     prompt_all: Option<usize>,
     link_hover: Option<usize>,
@@ -934,6 +951,9 @@ struct State {
     mouse_down: Option<u8>,
     selecting: bool,
     last_click: Instant,
+    /// Cell of the last click and the clicks in a row on it: 1, 2 (word) or 3 (line).
+    last_click_cell: (usize, usize),
+    clicks: u8,
     cursor_target: [f32; 4],
     cursor_smooth: [f32; 4],
     cursor_visible: bool,
@@ -2297,16 +2317,67 @@ impl State {
         self.relayout();
     }
 
+    /// One click starts a selection, two select a word, three a line. A repeat click must hit the same cell.
     fn start_selection(&mut self) {
-        let (point, side) = self.grid_point(self.mouse_px);
         let now = Instant::now();
-        let double = now.duration_since(self.last_click) < Duration::from_millis(400);
+        let cell = self.cell_at(self.mouse_px);
+        // Rules, chips, the mode line and the agent list are not text: a press there selects nothing.
+        let Some(zone) = self.zone_at(cell.1) else {
+            self.clear_selection();
+            self.prompt_all = None;
+            return self.mark_dirty();
+        };
+        self.sel_zone = zone;
+        let (point, side) = self.clamp_to_zone(self.grid_point(self.mouse_px));
+        let repeat = now.duration_since(self.last_click) < Duration::from_millis(400) && cell == self.last_click_cell;
+        self.clicks = if repeat { self.clicks % 3 + 1 } else { 1 };
         self.last_click = now;
-        let ty = if double { SelectionType::Semantic } else { SelectionType::Simple };
-        self.session().term.lock().selection = Some(Selection::new(ty, point, side));
+        self.last_click_cell = cell;
+        let ty = match self.clicks {
+            2 => SelectionType::Semantic,
+            3 => SelectionType::Lines,
+            _ => SelectionType::Simple,
+        };
+        self.select(ty, (point, side), (point, side));
         self.selecting = true;
         self.prompt_all = None;
         self.mark_dirty();
+    }
+
+    /// Area of a screen row for a new selection. None on the parts of the prompt area that are not text.
+    fn zone_at(&self, row: usize) -> Option<SelZone> {
+        match (self.prompt_box, self.prompt_floor) {
+            (Some((t, b)), _) if row > t && row < b => Some(SelZone::Prompt),
+            (_, Some(floor)) if row >= floor => None,
+            (_, Some(_)) => Some(SelZone::Conversation),
+            _ => Some(SelZone::Free),
+        }
+    }
+
+    /// Keeps a point of the drag inside the area where the drag started.
+    /// In the prompt: its text rows, after the 2 cells of "❯ ". In the conversation: above the prompt area.
+    fn clamp_to_zone(&self, (point, side): (Point, Side)) -> (Point, Side) {
+        let offset = self.session().term.lock().grid().display_offset() as i32;
+        let last = Column(self.session().cols.saturating_sub(1));
+        match (self.sel_zone, self.prompt_box, self.prompt_floor) {
+            (SelZone::Prompt, Some((t, b)), _) => {
+                let (lo, hi) = (Line(t as i32 + 1 - offset), Line(b as i32 - 1 - offset));
+                if point.line < lo {
+                    (Point::new(lo, Column(2)), Side::Left)
+                } else if point.line > hi {
+                    (Point::new(hi, last), Side::Right)
+                } else if point.column.0 < 2 {
+                    (Point::new(point.line, Column(2)), Side::Left)
+                } else {
+                    (point, side)
+                }
+            }
+            (SelZone::Conversation, _, Some(floor)) => {
+                let hi = Line(floor as i32 - 1 - offset);
+                if point.line > hi { (Point::new(hi, last), Side::Right) } else { (point, side) }
+            }
+            _ => (point, side),
+        }
     }
 
     /// Text of Claude's prompt: (first point, last point, upper bound of its chars). None when empty.
@@ -2344,9 +2415,26 @@ impl State {
         let right: &[u8] = if self.mode().contains(TermMode::APP_CURSOR) { b"\x1bOC" } else { b"\x1b[C" };
         let mut bytes = right.repeat(n);
         bytes.extend(std::iter::repeat_n(0x7f, n));
-        self.session().term.lock().selection = None;
+        self.clear_selection();
         self.session().write(bytes);
         true
+    }
+
+    /// Selects from `a` to `b` in the active session. The selection is kept across the app's redraws.
+    fn select(&mut self, ty: SelectionType, a: (Point, Side), b: (Point, Side)) {
+        let tab = &mut self.tabs[self.active];
+        let Some(session) = tab.session.as_ref() else {
+            return;
+        };
+        let mut term = session.term.lock();
+        let mut kept = keep::Kept::start(&mut term, ty, a);
+        kept.extend(&mut term, b);
+        tab.kept = Some(kept);
+    }
+
+    fn clear_selection(&mut self) {
+        self.tabs[self.active].kept = None;
+        self.session().term.lock().selection = None;
     }
 
     /// Selects the whole link and copies its text.
@@ -2355,22 +2443,24 @@ impl State {
             let l = &self.links[i];
             (l.row, l.start, l.end, l.url.clone())
         };
-        {
-            let mut term = self.session().term.lock();
-            let line = Line(row as i32 - term.grid().display_offset() as i32);
-            let mut sel = Selection::new(SelectionType::Simple, Point::new(line, Column(start)), Side::Left);
-            sel.update(Point::new(line, Column(end.saturating_sub(1))), Side::Right);
-            term.selection = Some(sel);
-        }
+        let line = Line(row as i32 - self.session().term.lock().grid().display_offset() as i32);
+        self.select(SelectionType::Simple, (Point::new(line, Column(start)), Side::Left), (Point::new(line, Column(end.saturating_sub(1))), Side::Right));
         self.prompt_all = None;
         let _ = arboard::Clipboard::new().and_then(|mut c| c.set_text(text));
         self.mark_dirty();
     }
 
-    /// Returns false when nothing is selected.
+    /// Returns false when nothing is selected. A selection the app has just erased copies its kept text.
+    /// Text selected in Claude's prompt is copied without the "❯ " and the indent of its rows.
     fn copy_selection(&mut self) -> bool {
-        let text = self.session().term.lock().selection_to_string();
-        let Some(text) = text.filter(|t| !t.is_empty()) else {
+        let shown = {
+            let term = self.session().term.lock();
+            let offset = term.grid().display_offset() as i32;
+            let prompt = self.prompt_box.map(|(t, b)| (Line(t as i32 + 1 - offset), Line(b as i32 - 1 - offset)));
+            term.selection.as_ref().and_then(|s| s.to_range(&*term)).map(|r| keep::copy_text(&term, r, prompt)).filter(|t| !t.is_empty())
+        };
+        let kept = self.tabs[self.active].kept.as_ref().map(|k| k.text.clone());
+        let Some(text) = shown.or(kept).filter(|t| !t.is_empty()) else {
             return false;
         };
         let _ = arboard::Clipboard::new().and_then(|mut c| c.set_text(text));
@@ -2546,6 +2636,9 @@ impl State {
         let frame_right = ox + (self.cols as f32 - 1.5) * cw;
         let mut links = annotate::links(&grid);
         let input = annotate::input_box(&grid);
+        // Last text cell of each row: a selection lights the text and one cell after it, not the blanks Claude pads rows with.
+        // A blank row shows no light.
+        let text_end: Vec<Option<usize>> = grid.iter().map(|r| r.iter().rposition(|c| !c.c.is_whitespace() && c.c != '\0')).collect();
         // Popups of the prompt: command suggestions above it, the agent list under it.
         let suggest = input.and_then(|(top, _)| annotate::suggestions(&grid, top));
         let agents = input.map_or(Vec::new(), |(_, bottom)| annotate::agent_rows(&grid, bottom + 1));
@@ -3257,7 +3350,11 @@ impl State {
                 let width = if in_diff[row] { width.min(frame_right - x).max(0.0) } else { width };
                 self.term_instances.push(rect(x, y, width, ch, to_linear4(bg, 1.0)));
             }
-            if selection.is_some_and(|sel| sel.contains(v.point)) {
+            // No highlight on what DW draws in place of the text: chips, the rules and the "❯ " of the prompt.
+            let drawn_over = hide
+                || text_end[row].is_none_or(|e| col > e + 1)
+                || input.is_some_and(|(t, b)| row == t || row == b || (row > t && row < b && col < 2));
+            if !drawn_over && selection.is_some_and(|sel| sel.contains(v.point)) {
                 self.term_instances.push(rect(x, y, width, ch, to_linear4(accent, 0.38)));
             }
             if hide {
@@ -3365,6 +3462,8 @@ impl State {
         self.row_shift = shift[pad..pad + self.rows].to_vec();
         self.row_pull = pull[pad..pad + self.rows].to_vec();
         self.prompt_box = input.and_then(|(t, b)| (t >= pad && b < pad + self.rows).then(|| (t - pad, b - pad)));
+        // The prompt area starts at Claude's notice, the command list or the top rule, whichever is higher.
+        self.prompt_floor = input.map(|_| notice.as_ref().map_or(input_top, |n| n.row.min(input_top)).saturating_sub(pad));
         // Same y as the text pass below: popups, list spacing, the prompt card and the agent lift.
         self.row_top = (pad..pad + self.rows)
             .map(|r| {
@@ -4344,6 +4443,8 @@ impl ApplicationHandler<UserEvent> for App {
             row_pull: Vec::new(),
             row_top: Vec::new(),
             prompt_box: None,
+            prompt_floor: None,
+            sel_zone: SelZone::Free,
             prompt_all: None,
             link_hover: None,
             rename: None,
@@ -4375,6 +4476,8 @@ impl ApplicationHandler<UserEvent> for App {
             mouse_down: None,
             selecting: false,
             last_click: Instant::now() - Duration::from_secs(1),
+            last_click_cell: (usize::MAX, usize::MAX),
+            clicks: 0,
             cursor_target: [0.0; 4],
             cursor_smooth: [0.0; 4],
             cursor_visible: false,
@@ -4526,6 +4629,12 @@ impl ApplicationHandler<UserEvent> for App {
             TermEvent::Wakeup => {
                 let tab = &mut st.tabs[index];
                 let now = Instant::now();
+                // The app may have erased the lines under the selection to draw them again.
+                if let (Some(kept), Some(session)) = (tab.kept.as_mut(), tab.session.as_ref()) {
+                    if !kept.restore(&mut session.term.lock(), now) {
+                        tab.kept = None;
+                    }
+                }
                 if now.duration_since(tab.last_output) > ACTIVITY_WINDOW {
                     tab.burst_start = now;
                 }
@@ -4735,9 +4844,7 @@ impl ApplicationHandler<UserEvent> for App {
                         // Ctrl+A selects the text of Claude's prompt (Claude itself has no selection).
                         if c.eq_ignore_ascii_case("a") && persist::is_claude(&st.tabs[st.active].launch.program) {
                             if let Some((a, b, n)) = st.prompt_span() {
-                                let mut sel = Selection::new(SelectionType::Simple, a, Side::Left);
-                                sel.update(b, Side::Right);
-                                st.session().term.lock().selection = Some(sel);
+                                st.select(SelectionType::Simple, (a, Side::Left), (b, Side::Right));
                                 st.prompt_all = Some(n);
                                 return st.mark_dirty();
                             }
@@ -4749,7 +4856,7 @@ impl ApplicationHandler<UserEvent> for App {
                                 st.clear_prompt();
                             }
                             st.prompt_all = None;
-                            st.session().term.lock().selection = None;
+                            st.clear_selection();
                             return st.mark_dirty();
                         }
                         if c.eq_ignore_ascii_case("v") && st.paste() {
@@ -4889,10 +4996,8 @@ impl ApplicationHandler<UserEvent> for App {
                             return st.mark_dirty();
                         }
                     }
-                    let mut term = st.session().term.lock();
-                    term.scroll_display(Scroll::Bottom);
-                    term.selection = None;
-                    drop(term);
+                    st.clear_selection();
+                    st.session().term.lock().scroll_display(Scroll::Bottom);
                     st.session().write(bytes);
                     st.last_key = Instant::now();
                     let printable = event.text.as_ref().is_some_and(|t| t.chars().any(|c| !c.is_control()));
@@ -5106,9 +5211,11 @@ impl ApplicationHandler<UserEvent> for App {
                 };
                 st.set_cursor_icon(icon);
                 if st.selecting {
-                    let (point, side) = st.grid_point(position);
-                    if let Some(sel) = st.session().term.lock().selection.as_mut() {
-                        sel.update(point, side);
+                    // From the kept anchor: the app may have erased the terminal's selection mid-drag.
+                    let end = st.clamp_to_zone(st.grid_point(position));
+                    let tab = &mut st.tabs[st.active];
+                    if let (Some(kept), Some(session)) = (tab.kept.as_mut(), tab.session.as_ref()) {
+                        kept.extend(&mut session.term.lock(), end);
                     }
                     return st.mark_dirty();
                 }
@@ -5536,7 +5643,10 @@ impl ApplicationHandler<UserEvent> for App {
                         (MouseButton::Left, true) => st.start_selection(),
                         (MouseButton::Left, false) if st.selecting => {
                             st.selecting = false;
-                            st.copy_selection();
+                            // A click without a drag selects nothing: nothing to keep.
+                            if !st.copy_selection() {
+                                st.clear_selection();
+                            }
                         }
                         (MouseButton::Right, true) => {
                             st.paste();
