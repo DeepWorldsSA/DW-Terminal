@@ -112,6 +112,8 @@ const LIVE_RETRY: Duration = Duration::from_secs(30);
 const ARTIFACT_SETTLE: Duration = Duration::from_millis(400);
 /// Air between the items of a menu or the agent list, in cell heights.
 const LIST_GAP: f32 = 0.4;
+/// Most rows read above the view to find the start of a block cut by its top edge.
+const CONTEXT_ROWS: usize = 400;
 // Delay between parking a session and freezing its process: lets an interrupted turn settle.
 const PAUSE_DELAY: Duration = Duration::from_millis(1500);
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
@@ -2622,6 +2624,32 @@ impl State {
                 }
             }
         }
+        // Rows above the built ones, up to the first row of the block that reaches into view: a table, a user
+        // message or a tool output keeps its look when its first row scrolls off. Context row = grid row + lead.
+        let mut above: Vec<Vec<annotate::Cell>> = Vec::new();
+        if grid.first().is_some_and(|r| annotate::continues_up(r)) {
+            let g = term.grid();
+            let first = -(g.history_size() as i32);
+            let mut line = -(pad as i32) - offset - 1;
+            while line >= first && above.len() < CONTEXT_ROWS {
+                let row: Vec<annotate::Cell> = (0..g.columns())
+                    .map(|col| {
+                        let cell = &g[Point::new(Line(line), Column(col))];
+                        annotate::Cell { c: cell.c, fg: cell.fg, bg: cell.bg }
+                    })
+                    .collect();
+                let more = annotate::continues_up(&row);
+                above.push(row);
+                if !more {
+                    break;
+                }
+                line -= 1;
+            }
+            above.reverse();
+        }
+        let lead = above.len();
+        let ctx_rows: Vec<Vec<annotate::Cell>> = if lead == 0 { Vec::new() } else { above.into_iter().chain(grid.iter().cloned()).collect() };
+        let ctx: &[Vec<annotate::Cell>] = if lead == 0 { &grid } else { &ctx_rows };
 
         // Pass 2: code blocks get a frame and the theme syntax palette; links get a color or a chip.
         // Diffs get the code frame too; code detection does not apply inside them.
@@ -2700,10 +2728,12 @@ impl State {
                 .is_none_or(|row| row.iter().all(|c| c.c.is_whitespace() || c.c == '\0'))
         };
         // The output of a result elbow: the indented rows under it. Returns (next elbow of the same tool, last row).
+        // Context rows: an elbow above the view still draws its trunk.
+        let ctx_end = cut_end + lead;
         let elbow_scan = |row: usize, col: usize| -> (Option<usize>, usize) {
             let blank = |c: &annotate::Cell| c.c.is_whitespace() || c.c == '\0';
-            for r in row + 1..cut_end {
-                let line = &grid[r];
+            for r in row + 1..ctx_end {
+                let line = &ctx[r];
                 if line.get(col).is_some_and(|c| c.c == '⎿') && line[..col].iter().all(blank) {
                     return (Some(r), r - 1);
                 }
@@ -2711,17 +2741,19 @@ impl State {
                     return (None, r - 1);
                 }
             }
-            (None, cut_end.saturating_sub(1))
+            (None, ctx_end.saturating_sub(1))
         };
-        // (elbow row, next elbow row, last output row): a trunk runs down from the elbow along its output.
-        let trunks: Vec<(usize, Option<usize>, usize)> = (0..cut_end)
+        // (elbow row, next elbow row, last output row, elbow column), context rows: a trunk runs down from the elbow
+        // along its output.
+        let trunks: Vec<(usize, Option<usize>, usize, usize)> = (0..ctx_end)
             .filter_map(|r| {
-                let col = grid[r].iter().position(|c| !(c.c.is_whitespace() || c.c == '\0'))?;
-                (grid[r][col].c == '⎿').then(|| {
+                let col = ctx[r].iter().position(|c| !(c.c.is_whitespace() || c.c == '\0'))?;
+                (ctx[r][col].c == '⎿').then(|| {
                     let (next, last) = elbow_scan(r, col);
-                    (r, next, last)
+                    (r, next, last, col)
                 })
             })
+            .filter(|&(r, _, last, _)| r >= lead || last >= lead)
             .collect();
         // (elbow row, px): the trunk of an elbow without a next one stops at the bottom of its last block.
         let mut trunk_end: Vec<(usize, f32)> = Vec::new();
@@ -2748,8 +2780,9 @@ impl State {
             let bar = (2.5 * s).round().max(2.0);
             let inset = |cut: bool| if cut { 0.0 } else { (4.0 * s).round() };
             // The trunk of the tool's elbows runs along the block: it is the block's line.
-            let under = trunks.iter().find(|&&(a, next, last)| a < b.first && next.map_or(b.last <= last, |z| b.last < z));
-            if let Some(&(a, next, _)) = under {
+            let (bf, bl) = (b.first + lead, b.last + lead);
+            let under = trunks.iter().find(|&&(a, next, last, _)| a < bf && next.map_or(bl <= last, |z| bl < z));
+            if let Some(&(a, next, _, _)) = under {
                 if next.is_none() {
                     trunk_end.retain(|t| t.0 != a);
                     trunk_end.push((a, y1 - inset(cut_bottom)));
@@ -2765,7 +2798,12 @@ impl State {
             ));
         }
         // User messages: a soft card in the session color replaces Claude's flat gray bar.
-        let users = annotate::user_blocks(&grid);
+        // Found on the context rows: a message whose first row is above the view keeps its card.
+        let users: Vec<annotate::UserBlock> = annotate::user_blocks(ctx)
+            .into_iter()
+            .filter(|u| u.last >= lead)
+            .map(|u| annotate::UserBlock { first: u.first.saturating_sub(lead), last: u.last - lead, bg: u.bg })
+            .collect();
         let mut user_bg: Vec<Option<Color>> = vec![None; n];
         for u in &users {
             user_bg[u.first..=u.last].fill(Some(u.bg));
@@ -3058,14 +3096,17 @@ impl State {
         }
         // Tables: a soft card in place of the borders, the header in the accent over a thin line,
         // striped body rows and faint column lines.
-        let mut tables = tables::tables(&grid);
+        // Found on the context rows, rows of a table are context rows: a table whose top is above the view keeps
+        // its card, which runs on past the top edge.
+        let mut tables: Vec<tables::Table> = tables::tables(ctx).into_iter().filter(|t| t.bottom >= lead).collect();
+        let view = |r: usize| r.saturating_sub(lead);
         // A Markdown table inside a code block stays code.
-        tables.retain(|t| !t.markdown || !in_code[t.top..=t.bottom].iter().any(|&c| c));
+        tables.retain(|t| !t.markdown || !in_code[view(t.top)..=view(t.bottom)].iter().any(|&c| c));
         let mut table_at: Vec<Option<usize>> = vec![None; n];
         for (k, t) in tables.iter().enumerate() {
-            table_at[t.top..=t.bottom].fill(Some(k));
-            let cx = |r: usize, c: usize| ox + c as f32 * cw + if c >= shift[r].1 { shift[r].0 } else { 0.0 };
-            let ry = |r: usize| oy + r as f32 * ch + row_dy[r];
+            table_at[view(t.top)..=view(t.bottom)].fill(Some(k));
+            let cx = |r: usize, c: usize| ox + c as f32 * cw + if c >= shift[view(r)].1 { shift[view(r)].0 } else { 0.0 };
+            let ry = |r: usize| oy + (r as f32 - lead as f32) * ch + row_dy[view(r)];
             let half = (0.5 * ch).round();
             let (x0, x1) = (cx(t.top, t.left) + (0.5 * cw).round(), cx(t.top, t.right) + (0.5 * cw).round());
             // Box tables: the card runs between the middles of the borders. Markdown has no borders:
@@ -3077,7 +3118,7 @@ impl State {
             };
             let inset = (4.0 * s).round();
             self.term_instances.push(ui::rounded([x0, y0, x1 - x0, y1 - y0], (8.0 * s).round(), ui::alpha(fg_default, 0.035)));
-            for (a, b) in t.rows.iter().skip(1).step_by(2) {
+            for (a, b) in t.rows.iter().skip(1).step_by(2).filter(|&&(_, b)| b >= lead) {
                 let band = [x0 + inset, ry(*a) - half + inset * 0.5, x1 - x0 - 2.0 * inset, (b - a + 1) as f32 * ch + 2.0 * half - inset];
                 self.term_instances.push(ui::rounded(band, (5.0 * s).round(), ui::alpha(fg_default, 0.04)));
             }
@@ -3200,6 +3241,21 @@ impl State {
                 .collect()
         });
 
+        // Trunks of elbows above the view: the part that reaches into it, as the elbow cell would draw it.
+        for &(a, next, _, col) in trunks.iter().filter(|tr| tr.0 < lead) {
+            let end = match next.filter(|&z| z >= lead).map(|z| z - lead) {
+                Some(next) => Some(oy + next as f32 * ch + prompt_dy(next) + row_dy[next]),
+                None if next.is_none() => trunk_end.iter().find(|te| te.0 == a).map(|te| te.1),
+                None => None,
+            };
+            if let Some(end) = end {
+                let t = (1.5 * s).round().max(1.0);
+                let cx = ox + col as f32 * cw + cw * 0.5 - t * 0.5;
+                let y = oy + (a as f32 - lead as f32) * ch;
+                let color = to_linear4(mix(default_bg, accent, 0.6), 1.0);
+                overlay.push(ui::rounded([cx.round(), y.round(), t, (end - y).round()], t * 0.5, color));
+            }
+        }
         for v in &visible {
             let (row, col, flags) = (v.row, v.col, v.flags);
             if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
@@ -3312,10 +3368,11 @@ impl State {
             }
             if let Some(t) = table_at[row].map(|k| &tables[k]).filter(|t| col >= t.left && col <= t.right) {
                 // The card replaces the borders; the header text takes the accent.
-                let md_border = t.markdown && (row == t.header.1 + 1 || (c == '|' && (col == t.left || col == t.right || t.seps.contains(&col))));
+                let r = row + lead;
+                let md_border = t.markdown && (r == t.header.1 + 1 || (c == '|' && (col == t.left || col == t.right || t.seps.contains(&col))));
                 if ('\u{2500}'..='\u{257F}').contains(&c) || md_border {
                     c = ' ';
-                } else if row >= t.header.0 && row <= t.header.1 {
+                } else if r >= t.header.0 && r <= t.header.1 {
                     fg = accent;
                     bold = true;
                 }
@@ -3372,10 +3429,10 @@ impl State {
                 let color = to_linear4(mix(default_bg, accent, 0.6), 1.0);
                 boxdraw::elbow(&mut overlay, cx, y, mid, x + 2.4 * cw, 0.45 * cw, t, color);
                 // A trunk runs left of the diff frame: down to the next elbow of the tool, or to the bottom of the diff.
-                let next = trunks.iter().find(|tr| tr.0 == row).and_then(|tr| tr.1);
+                let next = trunks.iter().find(|tr| tr.0 == row + lead).and_then(|tr| tr.1).map(|z| z - lead);
                 let end = match next {
                     Some(next) => Some(oy + next as f32 * ch + prompt_dy(next) + row_dy[next]),
-                    None => trunk_end.iter().find(|te| te.0 == row).map(|te| te.1),
+                    None => trunk_end.iter().find(|te| te.0 == row + lead).map(|te| te.1),
                 };
                 if let Some(end) = end {
                     overlay.push(ui::rounded([cx.round(), y.round(), t, (end - y).round()], t * 0.5, color));
