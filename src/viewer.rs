@@ -26,7 +26,37 @@ const HANDLE: f32 = 6.0;
 pub enum ViewerEvent {
     Title(String),
     Loading(bool, String),
+    /// Ctrl+click in the page: full screen on or off.
+    ToggleFull,
+    /// Escape in the page.
+    LeaveFull,
 }
+
+/// Reports Ctrl+click and Escape. An artifact runs in a cross-origin iframe without the IPC of DW:
+/// each frame posts to the top one, which forwards. Links and controls keep their own Ctrl+click.
+/// wry drops the IPC of file:/// pages: they start a navigation that DW cancels.
+const FULL_SCRIPT: &str = r#"(() => {
+  const send = (m) => window.top.postMessage({ dwViewer: m }, "*");
+  if (window === window.top) {
+    window.addEventListener("message", (e) => {
+      const m = e.data && e.data.dwViewer;
+      if (m !== "toggle-full" && m !== "leave-full") return;
+      if (location.protocol === "file:") location.href = "dw-viewer:" + m;
+      else window.ipc.postMessage(m);
+    });
+  }
+  window.addEventListener("click", (e) => {
+    if (!e.isTrusted || e.button !== 0 || !(e.ctrlKey || e.metaKey)) return;
+    const control = "a[href], button, input, textarea, select, label, summary, [contenteditable]";
+    if (e.composedPath().some((n) => n instanceof Element && n.matches(control))) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    send("toggle-full");
+  }, true);
+  window.addEventListener("keydown", (e) => {
+    if (e.isTrusted && e.key === "Escape" && !e.defaultPrevented) send("leave-full");
+  });
+})();"#;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ViewerHit {
@@ -45,6 +75,8 @@ pub struct Viewer {
     pub open: bool,
     /// Locked: the panel stays on screen for every tab, and follows the session that opened it.
     pub locked: bool,
+    /// The page covers the whole window, which is full screen.
+    pub full: bool,
     /// Address of the page on screen; `requested` is the one DW asked for.
     pub url: String,
     pub requested: String,
@@ -63,6 +95,15 @@ pub struct Viewer {
 const RELOAD_GAP: Duration = Duration::from_millis(1500);
 /// Page of a WebView started before its first open.
 const BLANK: &str = "about:blank";
+
+/// Message of FULL_SCRIPT.
+fn full_event(message: &str) -> Option<ViewerEvent> {
+    match message {
+        "toggle-full" => Some(ViewerEvent::ToggleFull),
+        "leave-full" => Some(ViewerEvent::LeaveFull),
+        _ => None,
+    }
+}
 
 /// Cheap test before `viewable`: artifacts and links that end in .html.
 pub fn candidate(link: &str) -> bool {
@@ -155,6 +196,7 @@ impl Viewer {
             view: None,
             open: false,
             locked: false,
+            full: false,
             url: String::new(),
             requested: String::new(),
             title: String::new(),
@@ -237,7 +279,7 @@ impl Viewer {
 
     fn build(&mut self, window: &Window, proxy: &EventLoopProxy<UserEvent>, url: &str, body: Rect, visible: bool) -> wry::Result<()> {
         let bg = self.bg;
-        let (title_proxy, load_proxy) = (proxy.clone(), proxy.clone());
+        let (title_proxy, load_proxy, full_proxy, nav_proxy) = (proxy.clone(), proxy.clone(), proxy.clone(), proxy.clone());
         let view = WebViewBuilder::new_with_web_context(&mut self.context)
             .with_url(url)
             .with_bounds(bounds(body))
@@ -250,6 +292,21 @@ impl Viewer {
             .with_on_page_load_handler(move |event, url| {
                 let started = matches!(event, PageLoadEvent::Started);
                 let _ = load_proxy.send_event(UserEvent::Viewer(ViewerEvent::Loading(started, url)));
+            })
+            .with_initialization_script_for_main_only(FULL_SCRIPT, false)
+            .with_ipc_handler(move |req| {
+                if let Some(event) = full_event(req.body()) {
+                    let _ = full_proxy.send_event(UserEvent::Viewer(event));
+                }
+            })
+            .with_navigation_handler(move |url| {
+                let Some(message) = url.strip_prefix("dw-viewer:") else {
+                    return true;
+                };
+                if let Some(event) = full_event(message) {
+                    let _ = nav_proxy.send_event(UserEvent::Viewer(event));
+                }
+                false
             })
             // Pop-ups and target=_blank links go to the system browser.
             .with_new_window_req_handler(|url, _| {
@@ -298,6 +355,13 @@ impl Viewer {
         }
     }
 
+    /// Gives the keyboard to the page.
+    pub fn focus(&self) {
+        if let Some(view) = self.view.as_ref().filter(|_| self.open) {
+            let _ = view.focus();
+        }
+    }
+
     /// Gives the keyboard back to the terminal.
     pub fn focus_parent(&self) {
         if let Some(view) = self.view.as_ref().filter(|_| self.open) {
@@ -317,6 +381,8 @@ impl Viewer {
                     self.url = url;
                 }
             }
+            // The window changes too: main handles them.
+            ViewerEvent::ToggleFull | ViewerEvent::LeaveFull => {}
         }
     }
 

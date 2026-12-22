@@ -57,6 +57,7 @@ works, which one waits for you, and what is left to test.
 ### Built-in viewer
 - A click on an artifact chip or a local `.html` path opens it in a panel right of the terminal.
 - The header has back, reload, open in the browser and close; drag the left edge to resize.
+- `Ctrl+click` in the page, or on its chip, shows it full screen. `Esc` or `Ctrl+click` goes back to the panel.
 - `Ctrl+Shift+A` shows or hides the panel. Sign in to claude.ai once in the panel: the sign-in stays.
 - Turn it off in **Settings → Open artifacts in the built-in viewer** to use the browser.
 
@@ -126,6 +127,7 @@ version is available. Turn it off in **Settings → Automatic updates**.
 | `Ctrl+T` | New session |
 | `Ctrl+C` | Copy the selection (does nothing in a Claude session when nothing is selected) |
 | `Ctrl+Shift+A` | Show or hide the built-in viewer |
+| `Ctrl+click` on an artifact | Full screen; `Esc` goes back |
 | `Ctrl+V` | Paste text, images or files |
 | `Ctrl+X` | Copy the selection, like `Ctrl+C` |
 | Select with the mouse | Copies the selection |

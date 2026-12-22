@@ -1028,6 +1028,33 @@ impl State {
         viewer::Layout::new(w - self.viewer_px(), top, w, h, self.scale(), self.glyphs.cell_h)
     }
 
+    /// Where the page goes: under the panel header, or the whole window in full screen.
+    fn viewer_body(&self) -> ui::Rect {
+        if self.viewer.full {
+            let (w, h) = self.renderer.size();
+            return [0.0, 0.0, w, h];
+        }
+        self.viewer_layout().body
+    }
+
+    /// Full screen for the page on screen. The sessions keep their size behind it.
+    fn set_viewer_full(&mut self, full: bool) {
+        if self.viewer.full == full || (full && (!self.viewer.open || self.settings_open)) {
+            return;
+        }
+        log_line(&format!("viewer full screen {full}"));
+        self.viewer.full = full;
+        self.window.set_fullscreen(full.then_some(winit::window::Fullscreen::Borderless(None)));
+        // The Resized event comes later: the page and the sessions need the new size now.
+        let size = self.window.inner_size();
+        self.renderer.resize(size.width, size.height);
+        self.hidden_at = None;
+        self.relayout();
+        if full {
+            self.viewer.focus();
+        }
+    }
+
     /// Opens `url` in the panel for the active session; the terminal narrows to make room.
     /// The artifacts already on screen count as seen: only later ones update the panel.
     fn open_viewer(&mut self, url: &str, bg: Rgb) {
@@ -1041,7 +1068,7 @@ impl State {
         log_line(&format!("viewer open {url}"));
         let was_open = self.viewer.open;
         self.viewer.open = true;
-        let body = self.viewer_layout().body;
+        let body = self.viewer_body();
         self.viewer.show(&self.window, &self.proxy, url, body, bg);
         if self.settings_open {
             self.viewer.cover(true);
@@ -1050,6 +1077,9 @@ impl State {
             tab.viewer_url = url.to_string();
             tab.viewer_open = self.viewer.open;
             self.viewer_owner = Some(tab.id);
+        }
+        if !self.viewer.open {
+            self.set_viewer_full(false);
         }
         if !was_open || !self.viewer.open {
             self.relayout();
@@ -1120,6 +1150,7 @@ impl State {
         }
         self.viewer_owner = None;
         self.viewer.hide();
+        self.set_viewer_full(false);
         self.viewer_hover = None;
         self.take_focus();
         self.relayout();
@@ -1176,6 +1207,7 @@ impl State {
         } else if self.viewer.open {
             self.viewer_owner = None;
             self.viewer.hide();
+            self.set_viewer_full(false);
             self.viewer_hover = None;
             self.relayout();
         }
@@ -1260,7 +1292,7 @@ impl State {
                     self.viewer.refresh();
                 } else {
                     log_line(&format!("viewer follows {url}"));
-                    let body = self.viewer_layout().body;
+                    let body = self.viewer_body();
                     self.viewer.show(&self.window, &self.proxy, &url, body, self.viewer.bg);
                     self.tabs[i].viewer_url = url;
                 }
@@ -2289,7 +2321,8 @@ impl State {
     }
 
     fn relayout(&mut self) {
-        let (cols, rows) = self.grid_size();
+        // Behind a full screen page the sessions keep their grid: a resize makes Claude print again.
+        let (cols, rows) = if self.viewer.full { (self.cols, self.rows) } else { self.grid_size() };
         self.cols = cols;
         self.rows = rows;
         let (cw, ch) = (self.glyphs.cell_w, self.glyphs.cell_h);
@@ -2299,7 +2332,7 @@ impl State {
             }
         }
         if self.viewer.open {
-            self.viewer.set_bounds(self.viewer_layout().body);
+            self.viewer.set_bounds(self.viewer_body());
         }
         if let Some(form) = &self.sync_form {
             let (w, h) = self.renderer.size();
@@ -4585,6 +4618,8 @@ impl ApplicationHandler<UserEvent> for App {
                 st.usage = Some(u);
                 return st.mark_dirty();
             }
+            UserEvent::Viewer(viewer::ViewerEvent::ToggleFull) => return st.set_viewer_full(!st.viewer.full),
+            UserEvent::Viewer(viewer::ViewerEvent::LeaveFull) => return st.set_viewer_full(false),
             UserEvent::Viewer(e) => {
                 st.viewer.on_event(e);
                 return st.window.request_redraw();
@@ -4814,6 +4849,9 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Focused(f) => {
                 st.focused = f;
                 st.hidden_at = None;
+                if f && st.viewer.full {
+                    st.viewer.focus();
+                }
                 if st.mode().contains(TermMode::FOCUS_IN_OUT) {
                     st.session().write(if f { b"\x1b[I".as_slice() } else { b"\x1b[O".as_slice() });
                 }
@@ -4826,6 +4864,13 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 let m = st.modifiers;
+                // The page hides the terminal: no key goes to a session out of sight.
+                if st.viewer.full {
+                    if event.logical_key == Key::Named(NamedKey::Escape) {
+                        st.set_viewer_full(false);
+                    }
+                    return;
+                }
                 if st.rename.is_some() {
                     let selected = std::mem::replace(&mut st.rename_selected, false);
                     match &event.logical_key {
@@ -5686,7 +5731,11 @@ impl ApplicationHandler<UserEvent> for App {
                         } else if let Some(url) = viewer::viewable(&st.links[i].url).filter(|_| self.config.viewer) {
                             // Artifacts and local HTML pages open in the panel, next to the session.
                             let bg = self.themes[self.theme].colors[BACKGROUND];
+                            let full = input::primary(st.modifiers);
                             st.open_viewer(&url, bg);
+                            if full {
+                                st.set_viewer_full(true);
+                            }
                         } else {
                             annotate::open_url(&st.links[i].url);
                         }
